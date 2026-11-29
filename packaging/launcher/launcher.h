@@ -6,7 +6,8 @@
 //   resources\
 //     runtime\            the game (GoldenEye 007.exe, DLLs, the port's pictures), logs\
 //     assets\             imported once from the player's own Xbox 360 package
-//     userdata\           saves, caches and ge.toml (settings)
+//     userdata\           saves, caches and ge.toml (settings), unless
+//                         userdata-location.txt names another folder
 //
 // Everything is found relative to this exe, so the folder can be moved.
 #pragma once
@@ -31,8 +32,10 @@ struct Paths {
   fs::path runtime;    // resources\runtime
   fs::path game_exe;   // runtime\GoldenEye 007.exe
   fs::path assets;     // resources\assets
-  fs::path userdata;   // resources\userdata
+  fs::path userdata;   // resources\userdata, or the folder the player chose (custom_userdata)
   fs::path config;     // userdata\ge.toml
+  fs::path userdata_pointer;     // resources\userdata-location.txt: the chosen folder, if any
+  bool custom_userdata = false;  // saves and settings live in a folder the player chose
   fs::path logs;       // runtime\logs (the game's own logs go there too)
   fs::path staging;    // resources\.import        (an import in progress)
   fs::path previous;   // resources\.assets-previous (the old copy during the swap)
@@ -53,6 +56,10 @@ bool IsInstalled(const Paths& p, std::wstring* missing);
 // Puts back resources\assets from .assets-previous if an import was cut off
 // in the middle of swapping the folders. Safe to call any time.
 void RecoverInterruptedSwap(const Paths& p);
+// Puts back program files from an update cut off half-way (*.update-old with
+// no file in its place), and clears what an update left behind (*.update-new,
+// the old launcher exe, resources\.update). update.cpp; safe to call any time.
+void RecoverInterruptedUpdate(const Paths& p);
 // True while the game from this folder is running (its exe cannot be opened
 // for writing then).
 bool GameRunning(const Paths& p);
@@ -99,6 +106,20 @@ struct ImportResult {
 ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_from,
                     const std::atomic<bool>& cancel, const Report& report);
 
+// ---------------------------------------------------- saves and settings --
+// Where saves, settings and caches live: resources\userdata by default, or a
+// folder the player chose in setup, recorded (absolute, UTF-8) in
+// resources\userdata-location.txt, which the game reads too. Updates never
+// touch either. The saves folder named by a resources folder (its pointer
+// file, else its userdata folder); used for previous installs too.
+fs::path UserDataIn(const fs::path& resources);
+// Moves to `folder` (empty: back to resources\userdata): checks it can be
+// written and is not inside the program or game data folders, copies the
+// current saves and settings there (never over files already there; the old
+// copy is left as it was), then writes or removes the pointer file and updates
+// p. *message gets a sentence for the player either way.
+bool SetUserDataLocation(Paths& p, const fs::path& folder, std::wstring* message);
+
 // ------------------------------------------------------------- settings --
 // ge.toml holds one "key = value" per line. Set replaces the key's line or
 // appends one; every other line is left as it is.
@@ -112,7 +133,16 @@ struct Extras {
   bool fullscreen = false;
   bool shortcut = false;
   bool complete = false;  // 100% game completion
+  bool lan = false;       // Windows Firewall lets other PCs reach this copy (LAN play)
 };
+// LAN play through Windows Firewall (core.cpp): our inbound rule for the game exe
+// is there and no block rule beats it.
+bool FirewallAllowsLan(const Paths& p);
+// Runs this launcher elevated with --firewall on|off (Windows asks for permission)
+// and waits. Returns a note for the player when the firewall was not changed.
+std::wstring RequestFirewall(const Paths& p, bool allow);
+// The elevated side of RequestFirewall. 0 done, 1 failed.
+int RunFirewallHelper(const Paths& p, bool allow);
 Extras CurrentExtras(const Paths& p, const fs::path& shortcut_folder);
 // Applies only what differs from `was`. ask_replace is asked before an
 // existing desktop shortcut that is not ours is replaced (nullptr: never).
@@ -136,6 +166,10 @@ struct SetupOptions {
   std::wstring reason;       // why setup opened (a missing file), for the log
 };
 int RunSetupWindow(HINSTANCE instance, const Paths& p, const SetupOptions& options);
+// --update (the game's Check for Updates > Update Now): downloads, verifies and
+// installs the latest release's program files (update.cpp). 0 when updated or
+// already up to date.
+int RunUpdateWindow(HINSTANCE instance, const Paths& p);
 
 // ---------------------------------------------------------------- utils --
 std::wstring FormatMB(uint64_t bytes);

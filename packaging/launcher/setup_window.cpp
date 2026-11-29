@@ -3,7 +3,8 @@
 // A classified dossier, after the game's own main menu: a manila folder on a
 // dark desk, a ruled sheet inside it, typewriter text in brown-black ink and red
 // rubber-stamp ink for what matters. One page: the package line (Browse Package
-// or drag and drop), the import progress, the three optional extras and Play.
+// or drag and drop), the import progress, the four optional extras, the saves
+// folder and Play.
 // Everything is painted with GDI+ in 96-DPI layout units and scaled for the
 // monitor's DPI, so the window stays sharp at any Windows scaling.
 #include <algorithm>
@@ -33,16 +34,18 @@ namespace {
 using namespace Gdiplus;
 
 // ------------------------------------------------------------- layout --
-constexpr float kW = 730, kH = 650;
+constexpr float kW = 730, kH = 734;
 constexpr float kUiScale = 1.18f;  // drawn 18% larger than the 96-DPI layout
-constexpr float kSheetX = 36, kSheetY = 54, kSheetW = 630, kSheetH = 566;
-constexpr float kFolderX = 22, kFolderY = 40, kFolderW = 658, kFolderH = 592;
+constexpr float kSheetX = 36, kSheetY = 54, kSheetW = 630, kSheetH = 650;
+constexpr float kFolderX = 22, kFolderY = 40, kFolderW = 658, kFolderH = 676;
 constexpr float kTabX = kFolderX + kFolderW, kTabTop = 72, kTabPitch = 140, kTabH = 130;
 constexpr float kRowsY = 242, kRowPitch = 30;   // candidate rows when several packages are found
 constexpr int kMaxRows = 4;
 constexpr float kExtrasY = 404, kExtraFirst = 432, kExtraPitch = 42;
+constexpr float kSavesY = kExtraFirst + 4 * kExtraPitch;  // the saves-folder row, after the four extras
+constexpr float kFootY = 668;                             // footer line and the two buttons
 
-enum Control { kNone = -1, kBrowse, kLeft, kPlay, kExtra0, kExtra1, kExtra2, kRow0 };
+enum Control { kNone = -1, kBrowse, kLeft, kPlay, kExtra0, kExtra1, kExtra2, kExtra3, kSaves, kSavesBrowse, kRow0 };
 
 enum class Mode { Idle, Choosing, Importing, Ready };
 
@@ -78,10 +81,12 @@ struct ExtraDef {
   const wchar_t* title;
   const wchar_t* detail;
 };
-const ExtraDef kExtraDefs[3] = {
+const ExtraDef kExtraDefs[4] = {
     {L"START IN FULLSCREEN", L"You can switch at any time in Help & Options > Video Settings."},
     {L"CREATE DESKTOP SHORTCUT", L"Adds a GoldenEye 007 icon to your desktop that opens this folder's game."},
     {L"100% GAME COMPLETION", L"Unlocks every mission on every difficulty, 007 mode and all cheats."},
+    {L"ALLOW LAN PLAY THROUGH WINDOWS FIREWALL",
+     L"Lets other PCs on your network join your matches. Windows asks for permission once."},
 };
 
 class SetupWindow {
@@ -108,6 +113,7 @@ class SetupWindow {
 
   void Start();
   void Browse();
+  void ChooseSavesFolder();
   void SelectPath(const fs::path& path);
   void StartImport(Source source);  // by value: it may come from candidates_, which is cleared
   void OnProgress(ProgressMsg* msg);
@@ -116,7 +122,7 @@ class SetupWindow {
   void RequestClose();
   void Invalidate() { InvalidateRect(hwnd_, nullptr, FALSE); }
 
-  const Paths& p_;
+  Paths p_;  // a copy: the saves folder can change (SetUserDataLocation)
   SetupOptions options_;
   HWND hwnd_ = nullptr;
   HICON icon_ = nullptr;
@@ -132,6 +138,8 @@ class SetupWindow {
   int progress_ = 0;
   bool show_bar_ = false;
   Extras want_, was_;
+  // The saves folder (empty: resources\userdata), applied on Play like the extras.
+  fs::path want_saves_, was_saves_;
   Control hover_ = kNone, pressed_ = kNone;
   bool tracking_ = false;
   std::atomic<bool> cancel_{false};
@@ -207,11 +215,14 @@ void SetupWindow::ApplyScale(UINT dpi, const RECT* suggested) {
 RectL SetupWindow::ControlRect(Control id) const {
   switch (id) {
     case kBrowse: return {516, 238, 150, 36};
-    case kLeft: return {412, 571, 96, 40};
-    case kPlay: return {520, 566, 146, 50};
+    case kLeft: return {412, kFootY - 13, 96, 40};
+    case kPlay: return {520, kFootY - 18, 146, 50};
+    case kSaves: return {54, kSavesY - 4, 612, kExtraPitch - 2};
+    case kSavesBrowse: return {516, kSavesY + 1, 150, 32};
     case kExtra0:
     case kExtra1:
-    case kExtra2: return {54, kExtraFirst + (id - kExtra0) * kExtraPitch - 4, 612, kExtraPitch - 2};
+    case kExtra2:
+    case kExtra3: return {54, kExtraFirst + (id - kExtra0) * kExtraPitch - 4, 612, kExtraPitch - 2};
     default: {
       const int row = id - kRow0;
       return {54, kRowsY + row * kRowPitch, 448, kRowPitch - 2};
@@ -224,15 +235,18 @@ bool SetupWindow::Enabled(Control id) const {
     case kBrowse: return mode_ != Mode::Importing && !imported_now_;
     case kLeft: return !(mode_ == Mode::Importing && cancel_.load());
     case kPlay: return mode_ == Mode::Ready && installed_;
+    case kSaves:
+    case kSavesBrowse: return mode_ != Mode::Importing;
     case kExtra0:
     case kExtra1:
-    case kExtra2: return true;
+    case kExtra2:
+    case kExtra3: return true;
     default: return mode_ == Mode::Choosing && id - kRow0 < static_cast<int>(candidates_.size());
   }
 }
 
 Control SetupWindow::HitTest(float x, float y) const {
-  std::vector<Control> ids = {kBrowse, kLeft, kPlay, kExtra0, kExtra1, kExtra2};
+  std::vector<Control> ids = {kBrowse, kLeft, kPlay, kExtra0, kExtra1, kExtra2, kExtra3, kSavesBrowse, kSaves};
   if (mode_ == Mode::Choosing) {
     for (int i = 0; i < static_cast<int>(candidates_.size()) && i < kMaxRows; ++i)
       ids.push_back(static_cast<Control>(kRow0 + i));
@@ -445,8 +459,8 @@ void SetupWindow::Paint(HDC dc) {
               RectF(56, kExtrasY, 610, 22));
     Pen divider(Color(120, 43, 36, 24), 1);
     g.DrawLine(&divider, 56.0f, kExtrasY + 22, 666.0f, kExtrasY + 22);
-    const bool on[3] = {want_.fullscreen, want_.shortcut, want_.complete};
-    for (int i = 0; i < 3; ++i) {
+    const bool on[4] = {want_.fullscreen, want_.shortcut, want_.complete, want_.lan};
+    for (int i = 0; i < 4; ++i) {
       const float y = kExtraFirst + i * kExtraPitch;
       if (hover_ == kExtra0 + i) {
         SolidBrush hover(Color(40, 107, 90, 56));
@@ -465,10 +479,33 @@ void SetupWindow::Paint(HDC dc) {
       PaintText(g, kExtraDefs[i].title, row_title_.get(), ink::Text, RectF(94, y - 1, 570, 22));
       PaintText(g, kExtraDefs[i].detail, row_detail_.get(), ink::Soft, RectF(94, y + 19, 570, 20));
     }
+    // Saves and settings folder: unticked = this folder; ticked = the chosen one, named below.
+    {
+      const float y = kSavesY;
+      const bool custom = !want_saves_.empty();
+      if (hover_ == kSaves || hover_ == kSavesBrowse) {
+        SolidBrush hover(Color(40, 107, 90, 56));
+        const RectL r = ControlRect(kSaves);
+        g.FillRectangle(&hover, r.x, r.y, r.w, r.h);
+      }
+      Pen box(Hex(ink::Text), 1.6f);
+      g.DrawRectangle(&box, 58.0f, y + 3, 20.0f, 20.0f);
+      if (custom) {
+        Pen x(Hex(ink::Red), 2.6f);
+        x.SetStartCap(LineCapRound);
+        x.SetEndCap(LineCapRound);
+        g.DrawLine(&x, 60.0f, y + 5, 77.0f, y + 22);
+        g.DrawLine(&x, 77.0f, y + 4, 61.0f, y + 23);
+      }
+      PaintText(g, L"KEEP SAVES AND SETTINGS IN ANOTHER FOLDER", row_title_.get(), ink::Text, RectF(94, y - 1, 416, 22));
+      PaintText(g, custom ? want_saves_.wstring() : std::wstring(L"Off: they stay in this folder (resources\\userdata)."),
+                row_detail_.get(), custom ? ink::Text : ink::Soft, RectF(94, y + 19, 416, 20));
+      PaintButton(g, kSavesBrowse, L"CHOOSE FOLDER", Enabled(kSavesBrowse), false, button_.get());
+    }
 
     // Footer and the two buttons.
     PaintText(g, std::wstring(L"XBOX LIVE ARCADE  ") + kDot + L"  TITLE ID 584108A9", foot_.get(), ink::Muted,
-              RectF(56, 584, 340, 18));
+              RectF(56, kFootY, 340, 18));
     const wchar_t* left = mode_ == Mode::Importing ? (cancel_.load() ? L"CANCELLING" : L"CANCEL") : L"CLOSE";
     PaintButton(g, kLeft, left, Enabled(kLeft), false, button_.get());
     PaintButton(g, kPlay, L"PLAY", Enabled(kPlay), true, play_.get());
@@ -488,6 +525,8 @@ void SetupWindow::Start() {
   // switches it off.
   was_ = installed_ ? CurrentExtras(p_, options_.shortcut_folder) : Extras{};
   want_ = was_;
+  was_saves_ = p_.custom_userdata ? p_.userdata : fs::path();
+  want_saves_ = was_saves_;
   // On a handheld (Legion Go, Steam Deck, ROG Ally) a first setup starts the
   // game in fullscreen, the same choice the game makes for itself there; the
   // box can still be unticked.
@@ -502,7 +541,8 @@ void SetupWindow::Start() {
     hint_ = L"Press Play, change your extras, or import your package again to repair the game data.";
     path_text_ = L"resources\\assets";
     path_set_ = true;
-    status_ = L"✓  Game data imported. Saves and settings are in resources\\userdata.";
+    status_ = p_.custom_userdata ? L"✓  Game data imported. Saves and settings are in the folder shown below."
+                                 : L"✓  Game data imported. Saves and settings are in resources\\userdata.";
     status_color_ = ink::Ok;
     phase_.clear();
     Invalidate();
@@ -558,6 +598,37 @@ void SetupWindow::Browse() {
     }
   }
   dialog->Release();
+}
+
+// The folder for saves and settings (applied on Play).
+void SetupWindow::ChooseSavesFolder() {
+  IFileOpenDialog* dialog = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return;
+  DWORD flags = 0;
+  dialog->GetOptions(&flags);
+  dialog->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT);
+  dialog->SetTitle(L"Choose a folder for your GoldenEye 007 saves and settings");
+  dialog->SetOkButtonLabel(L"Use this folder");
+  IShellItem* start = nullptr;
+  const fs::path from = want_saves_.empty() ? p_.root : want_saves_;
+  if (SUCCEEDED(SHCreateItemFromParsingName(from.c_str(), nullptr, IID_PPV_ARGS(&start)))) {
+    dialog->SetFolder(start);
+    start->Release();
+  }
+  if (SUCCEEDED(dialog->Show(hwnd_))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dialog->GetResult(&item))) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        // Choosing this copy's own userdata folder is the default.
+        want_saves_ = SameFile(path, p_.resources / L"userdata") ? fs::path() : fs::path(path);
+        CoTaskMemFree(path);
+      }
+      item->Release();
+    }
+  }
+  dialog->Release();
+  Invalidate();
 }
 
 void SetupWindow::SelectPath(const fs::path& path) {
@@ -668,6 +739,16 @@ void SetupWindow::OnDone(ImportResult* result) {
 }
 
 void SetupWindow::Play() {
+  // A new saves folder first, so the extras (fullscreen and 100% are settings and saves) go there.
+  if (_wcsicmp(want_saves_.wstring().c_str(), was_saves_.wstring().c_str()) != 0) {
+    std::wstring message;
+    if (!SetUserDataLocation(p_, want_saves_, &message)) {
+      MessageBoxW(hwnd_, message.c_str(), L"GoldenEye 007", MB_OK | MB_ICONWARNING);
+      return;
+    }
+    was_saves_ = want_saves_;
+    MessageBoxW(hwnd_, message.c_str(), L"GoldenEye 007", MB_OK | MB_ICONINFORMATION);
+  }
   const std::wstring note = ApplyExtras(p_, want_, was_, options_.shortcut_folder, [this](const fs::path& link) {
     const std::wstring text = L"There is already a GoldenEye 007 shortcut on your desktop that opens a different copy:\n\n" +
                               link.wstring() + L"\n\nReplace it with one for this folder?";
@@ -711,6 +792,13 @@ void SetupWindow::Click(Control id) {
     case kExtra0: want_.fullscreen = !want_.fullscreen; break;
     case kExtra1: want_.shortcut = !want_.shortcut; break;
     case kExtra2: want_.complete = !want_.complete; break;
+    case kExtra3: want_.lan = !want_.lan; break;
+    case kSaves:
+      // Unticked: choose a folder; ticked: back to this folder (resources\userdata).
+      if (want_saves_.empty()) ChooseSavesFolder();
+      else want_saves_.clear();
+      break;
+    case kSavesBrowse: ChooseSavesFolder(); break;
     default:
       if (id >= kRow0 && id - kRow0 < static_cast<int>(candidates_.size())) StartImport(candidates_[id - kRow0]);
       break;

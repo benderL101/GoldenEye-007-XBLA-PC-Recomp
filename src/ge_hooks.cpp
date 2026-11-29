@@ -35,10 +35,13 @@
 #include <rex/system/xmemory.h>
 #include <rex/graphics/graphics_system.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/ui/presenter.h>  // SetFatalGpuLossHook
 #include <rex/system/xthread.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/user_profile.h>
 #include <cstdio>
+#include <csignal>
+#include <cstdlib>
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -47,6 +50,8 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>  // ShellExecuteW (WIN32_LEAN_AND_MEAN excludes it)
+#include <winevt.h>    // EvtQuery: Windows' crash records, copied into the log
+#pragma comment(lib, "wevtapi.lib")
 #include <string>
 #include <set>
 #include <rex/filesystem.h>
@@ -179,7 +184,23 @@ void ResizeGameWindow(int w, int h) {
 // close ends with the SDK's own lines), or (for a crash, which otherwise just cut the log off) the exception
 // and where it happened. The SDK's own vectored handler sees faults first and
 // handles the expected ones; this filter only runs for a real crash.
+void RestartSelf();
+void NativeReportDeviceLost();  // ge_native_gpu.cpp
+bool NativeDeviceLost();
+void NativeEnableDred();
 namespace {
+// The device loss is seen by the presenter's hook and, when drawing faults on
+// the lost device, by the crash filter: the first one restarts the game.
+void restart_after_device_loss(const char* how) {
+  static std::atomic<bool> restarting{false};
+  if (restarting.exchange(true)) {
+    Sleep(INFINITE);  // the other thread is restarting the game
+  }
+  REXLOG_ERROR("Graphics device lost ({}): restarting the game", how);
+  rex::FlushLogging();
+  NativeReportDeviceLost();
+  RestartSelf();
+}
 LONG WINAPI ge_crash_filter(EXCEPTION_POINTERS* ep) {
   const EXCEPTION_RECORD* r = ep->ExceptionRecord;
   HMODULE mod = nullptr;
@@ -200,15 +221,123 @@ LONG WINAPI ge_crash_filter(EXCEPTION_POINTERS* ep) {
                  at - reinterpret_cast<uintptr_t>(mod), GetCurrentThreadId());
   }
   rex::FlushLogging();
+  if (NativeDeviceLost()) restart_after_device_loss("a fault while drawing on it");
   return EXCEPTION_CONTINUE_SEARCH;
 }
 void log_closing(const char* why) {
   REXLOG_INFO("Game {}", why);
   rex::FlushLogging();
 }
+// Ends the C runtime takes without an exception the filter above sees: abort()
+// (std::terminate, an uncaught exception on a noexcept path), a bad argument to
+// a CRT function, a pure virtual call. Each logs, then ends the game as before.
+void ge_abort_signal(int) {
+  REXLOG_ERROR("Game crashed: abort (std::terminate or a failed check), thread {}", GetCurrentThreadId());
+  rex::FlushLogging();
+}
+void ge_invalid_parameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+  REXLOG_ERROR("Game crashed: invalid argument to a C runtime function, thread {}", GetCurrentThreadId());
+  rex::FlushLogging();
+  __fastfail(FAST_FAIL_INVALID_ARG);
+}
+void ge_purecall() {
+  REXLOG_ERROR("Game crashed: pure virtual call, thread {}", GetCurrentThreadId());
+  rex::FlushLogging();
+  __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+}
+// Windows' own records of earlier ends (the last 7 days), copied into this log so
+// a player only has to send the log: Application Error / Windows Error
+// Reporting entries naming the game (exception code, faulting module), and
+// display driver resets (4101 "display driver stopped responding").
+std::string event_summary(EVT_HANDLE ev) {
+  DWORD used = 0, props = 0;
+  EvtRender(nullptr, ev, EvtRenderEventXml, 0, nullptr, &used, &props);
+  std::wstring xml(used / sizeof(wchar_t) + 1, L'\0');
+  if (!EvtRender(nullptr, ev, EvtRenderEventXml, DWORD(xml.size() * sizeof(wchar_t)), xml.data(), &used, &props))
+    return {};
+  auto narrow = [](std::wstring_view w) {
+    std::string s;
+    for (wchar_t c : w) s += c < 128 ? char(c) : '?';
+    return s;
+  };
+  auto attr = [&](std::wstring_view tag, std::wstring_view name) -> std::string {
+    const size_t t = xml.find(tag);
+    if (t == std::wstring::npos) return {};
+    const size_t a = xml.find(std::wstring(name) + L"='", t);
+    if (a == std::wstring::npos) return {};
+    const size_t b = a + name.size() + 2, e = xml.find(L'\'', b);
+    return narrow(std::wstring_view(xml).substr(b, e - b));
+  };
+  auto element = [&](std::wstring_view tag) -> std::string {
+    const size_t t = xml.find(std::wstring(L"<") + std::wstring(tag) + L">");
+    if (t == std::wstring::npos) return {};
+    const size_t b = t + tag.size() + 2, e = xml.find(L'<', b);
+    return narrow(std::wstring_view(xml).substr(b, e - b));
+  };
+  std::string out = attr(L"<TimeCreated", L"SystemTime") + " " + attr(L"<Provider", L"Name") + " event " +
+                    element(L"EventID") + ":";
+  for (size_t p = xml.find(L"<Data"); p != std::wstring::npos && out.size() < 900; p = xml.find(L"<Data", p + 1)) {
+    const size_t gt = xml.find(L'>', p);
+    if (gt == std::wstring::npos || xml[gt - 1] == L'/') continue;  // empty <Data/>
+    const size_t end = xml.find(L"</Data>", gt);
+    if (end == std::wstring::npos) break;
+    std::string v = narrow(std::wstring_view(xml).substr(gt + 1, end - gt - 1));
+    if (v.empty()) continue;
+    if (v.size() > 160) v = v.substr(0, 160) + "...";
+    out += " | " + v;
+  }
+  return out;
+}
+
+void log_windows_events(const wchar_t* channel, const wchar_t* query, const char* must_contain) {
+  EVT_HANDLE q = EvtQuery(nullptr, channel, query, EvtQueryChannelPath | EvtQueryReverseDirection);
+  if (!q) return;
+  EVT_HANDLE evs[16];
+  DWORD n = 0;
+  int logged = 0;
+  while (logged < 8 && EvtNext(q, 16, evs, 1000, 0, &n)) {
+    for (DWORD i = 0; i < n; ++i) {
+      if (logged < 8) {
+        const std::string s = event_summary(evs[i]);
+        if (!s.empty() && (!must_contain || s.find(must_contain) != std::string::npos)) {
+          REXLOG_INFO("Windows log: {}", s);
+          ++logged;
+        }
+      }
+      EvtClose(evs[i]);
+    }
+  }
+  EvtClose(q);
+  if (!logged) REXLOG_INFO("Windows log: no matching {} entries in the last 7 days", must_contain ? "game crash" : "display driver");
+}
 }  // namespace
 
-void InstallCrashLog() { SetUnhandledExceptionFilter(ge_crash_filter); }
+void InstallCrashLog() {
+  // The graphics device lost (a GPU hang the driver reset, as on an HD 620 in
+  // Dam): the presenter would abort with nothing in the log. Log why (the
+  // native renderer adds D3D12's breadcrumbs), then start the game again.
+  NativeEnableDred();
+  rex::ui::Presenter::SetFatalGpuLossHook([](bool is_responsible) {
+    restart_after_device_loss(is_responsible ? "reset by a bad command" : "removed");
+  });
+  std::thread([] {
+    // 1000 Application Error, 1001 Windows Error Reporting, 1002 Application Hang.
+    log_windows_events(L"Application",
+                       L"*[System[(EventID=1000 or EventID=1001 or EventID=1002) and "
+                       L"TimeCreated[timediff(@SystemTime) <= 604800000]]]",
+                       "GoldenEye 007.exe");
+    // 4101 display driver stopped responding and recovered; 4116/4117 it failed to.
+    log_windows_events(L"System",
+                       L"*[System[(EventID=4101 or EventID=4116 or EventID=4117) and "
+                       L"TimeCreated[timediff(@SystemTime) <= 604800000]]]",
+                       nullptr);
+    rex::FlushLogging();
+  }).detach();
+  SetUnhandledExceptionFilter(ge_crash_filter);
+  std::signal(SIGABRT, ge_abort_signal);
+  _set_invalid_parameter_handler(ge_invalid_parameter);
+  _set_purecall_handler(ge_purecall);
+}
 
 void RestartSelf() {
   LaunchSelfDetached();
@@ -1830,11 +1959,19 @@ void SetPointerVisibleHandler(std::function<void(bool)> handler) {
 // cannot compound. The normal 60 degree view gets the full extra; zoomed views
 // (sniper, watch) blend back to their own value below 30 degrees, so zoom
 // levels are unchanged.
-REXCVAR_DEFINE_DOUBLE(ge_fov_extra, 10.0, "Video",
+REXCVAR_DEFINE_DOUBLE(ge_fov_extra, 0.0, "Video",
                       "Degrees added to the normal field of view (0 = original)")
     .range(0.0, 30.0);
 
 void ge_fov_set(PPCRegister& f2) {
+  // Off (#21): this widens only the fov the game keeps for its crosshair-to-
+  // shot and culling maths (player+4444), not the one the picture is drawn with
+  // (the viewport's own, passed to the projection in sub_8210DF98), so the view
+  // never widened and every off-centre shot landed outside the crosshair. A
+  // working FOV must widen both; until then the game keeps its own view, and a
+  // value saved in ge.toml does nothing.
+  constexpr bool kFovExtraEnabled = false;
+  if (!kFovExtraEnabled) return;
   const double extra = REXCVAR_GET(ge_fov_extra);
   if (extra <= 0.0) return;
   const double fov = f2.f64;
@@ -1855,6 +1992,34 @@ bool ge_skip_joke_screen(PPCRegister& /*r3*/) { return true; }
 // New saves start with Look Up/Down = Upright (option 3 set) instead of
 // following the Xbox profile's Y inversion.
 void ge_look_default(PPCRegister& r5) { r5.u64 = 1; }
+
+// Camera Bob (Other Settings; the setting is ge_view_bob). The head update
+// sub_820AEB80 (the N64's bheadUpdate) builds the eye's offset (r1+96), look
+// (r1+112) and up (r1+80) vectors from
+// Bond's walk animation and idle breathing, then hands them on at 0x820AF08C.
+// The game's "Camera Roll While Walking" option only straightens the up
+// vector, so the eye still bobs and sways. Off, the eye stays at the resting
+// height (player+1656, the value it has standing still) looking straight ahead
+// with no roll; the offset's x and z stay, as they are what moves Bond.
+REXCVAR_DEFINE_BOOL(ge_view_bob, true, "Video",
+                    "Camera bob while walking (off = the camera stays level and steady)");
+
+void ge_view_bob_hold(PPCRegister& r1) {
+  if (REXCVAR_GET(ge_view_bob)) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  const uint32_t player = LD32(base, 0x82F1FAACu);
+  if (!player) return;
+  const uint32_t sp = r1.u32;
+  // Only the height: the walk code (sub_820BC030, sub_820BDAC8) moves Bond by
+  // the offset's x and z, so zeroing those stopped him walking.
+  STF32(base, sp + 100, LDF32(base, player + 1656));
+  STF32(base, sp + 112, 0.0f);
+  STF32(base, sp + 116, 0.0f);
+  STF32(base, sp + 120, 1.0f);
+  STF32(base, sp + 80, 0.0f);
+  STF32(base, sp + 84, 1.0f);
+  STF32(base, sp + 88, 0.0f);
+}
 
 // The save routine's "Saving content. Please don't turn off your console."
 // notice is console TCR text; skip showing it. Other notices still show.
@@ -2763,7 +2928,13 @@ void ge_mouse_camera(uint8_t* base) {
     look_mdx = 0.f;  // do not also write the transient on-foot camera yaw
   }
 
+  // #21: who is aiming this time, the mouse or the controller's look stick.
+  // Only mouse aim pins the crosshair to the middle (#61); with the stick the
+  // game's own precise aim runs (the crosshair moves, the view turns near the
+  // screen edge, as on the Xbox 360).
+  static bool mouse_aim = false;
   if (aim_mode != prev_aim_mode) {
+    mouse_aim = false;
     if (aim_mode != 0) {  // entering aim mode -> reset gun position
       STF32(base, player + GE_OFF_GUN_X, 0.f);
       STF32(base, player + GE_OFF_GUN_Y, 0.f);
@@ -2798,6 +2969,7 @@ void ge_mouse_camera(uint8_t* base) {
     // v1.2.2) and hold the crosshair + gun centred, so there is nothing for the
     // game to spring back to.
     if (look_mdx != 0.f || mdy != 0.f) {
+      mouse_aim = true;
       float camX = LDF32(base, player + GE_OFF_CAM_X);
       float camY = LDF32(base, player + GE_OFF_CAM_Y);
       camX += (invert_x ? -1.f : 1.f) * (look_mdx / 10.f) * aim_sens;
@@ -2805,10 +2977,18 @@ void ge_mouse_camera(uint8_t* base) {
       STF32(base, player + GE_OFF_CAM_X, camX);
       STF32(base, player + GE_OFF_CAM_Y, camY);
     }
-    STF32(base, player + GE_OFF_CH_X, 0.f);
-    STF32(base, player + GE_OFF_CH_Y, 0.f);
-    STF32(base, player + GE_OFF_GUN_X, 0.f);
-    STF32(base, player + GE_OFF_GUN_Y, 0.f);
+    // The slot-0 pad's right stick (RX +8, RY +10, s16 BE) past the game's
+    // own deadzone hands the aim back to the controller.
+    constexpr uint32_t kPad0 = 0x830C8B9Cu;  // GE_PAD0
+    const int rx = static_cast<int16_t>(LD16(base, kPad0 + 8));
+    const int ry = static_cast<int16_t>(LD16(base, kPad0 + 10));
+    if (std::abs(rx) > 6000 || std::abs(ry) > 6000) mouse_aim = false;
+    if (mouse_aim) {
+      STF32(base, player + GE_OFF_CH_X, 0.f);
+      STF32(base, player + GE_OFF_CH_Y, 0.f);
+      STF32(base, player + GE_OFF_GUN_X, 0.f);
+      STF32(base, player + GE_OFF_GUN_Y, 0.f);
+    }
     start_centering = false;   // nothing to centre -> no spring-back
     disable_sway = false;
   } else {
@@ -2894,6 +3074,148 @@ void ge_mouse_camera(uint8_t* base) {
     STF32(base, player + GE_OFF_GUN_X, gX);
     STF32(base, player + GE_OFF_GUN_Y, gY);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Modern stick look (issue #20, off by default). The game's own right-stick
+// look has a large deadzone and turns with an acceleration ramp, and in aim
+// mode the stick moves the crosshair, which springs back to the middle when
+// the stick is let go. With ge_pad_modern_look the look stick turns the camera
+// directly instead, at a speed in proportion to how far it is pushed (after a
+// small adjustable deadzone), as mouse-look does.
+//
+// It works inside the game's per-player camera routine sub_820B99E8, which the
+// game runs for each player with that player's own two sticks (N64 units,
+// -80..80), so every pad in split-screen gets it independently, with that
+// player's own Look Up/Down setting. At 0x820B9BFC the look stick (after the
+// control style's swap: style 2 is southpaw) is at r1+548 / r1+556 and in
+// f0 / f11; we read it, zero it so the game's own look does nothing, and turn
+// that player's yaw/pitch (player+0x254 / +0x264, degrees, as mouse-look
+// writes them). Control styles 1 and 3 turn and look up/down with the move
+// stick instead, so they keep the game's own handling, as does the tank.
+// ---------------------------------------------------------------------------
+REXCVAR_DEFINE_BOOL(ge_pad_modern_look, false, "Input",
+                    "Controller: the look stick turns the camera directly and linearly "
+                    "(no acceleration, no spring back, own deadzone)");
+REXCVAR_DEFINE_DOUBLE(ge_pad_look_sens, 1.0, "Input",
+                      "Controller look speed with modern stick look (1 = 210 degrees a second "
+                      "at full tilt)")
+    .range(0.1, 4.0);
+REXCVAR_DEFINE_DOUBLE(ge_pad_look_sens_y, 0.7, "Input",
+                      "Controller look up/down speed, as a share of the left/right speed")
+    .range(0.1, 2.0);
+REXCVAR_DEFINE_DOUBLE(ge_pad_aim_sens, 0.5, "Input",
+                      "Controller look speed while holding precise aim (share of the look speed)")
+    .range(0.1, 2.0);
+REXCVAR_DEFINE_DOUBLE(ge_pad_deadzone, 0.12, "Input",
+                      "Controller look stick inner deadzone (share of full tilt)")
+    .range(0.0, 0.6);
+REXCVAR_DEFINE_DOUBLE(ge_pad_outer_deadzone, 0.05, "Input",
+                      "Controller look stick outer deadzone: this much short of full tilt "
+                      "already counts as full speed")
+    .range(0.0, 0.4);
+REXCVAR_DEFINE_DOUBLE(ge_pad_look_curve, 1.0, "Input",
+                      "Controller look response: 1 = linear, higher = finer near the centre")
+    .range(1.0, 3.0);
+REXCVAR_DEFINE_BOOL(ge_debug_pad_look, false, "Debug",
+                    "Test-only: log the look stick values the camera routine gets");
+
+namespace {
+int g_pad_look_style = 0;  // the current player's control style (ge_pad_look_style)
+bool g_pad_look_on = false;  // modern look drives the current player's camera this update
+// The game's look stick at full tilt, in the units the camera routine gets.
+constexpr float kPadStickMax = 80.0f;
+constexpr float kPadYawPerSec = 210.f;  // degrees a second at full tilt, sens 1 (the game's own top speed)
+constexpr float kPadFrameSec = 1.f / 60.f;  // the game's update rate
+}  // namespace
+
+void ge_pad_look_style(PPCRegister& r3) { g_pad_look_style = r3.s32; }
+
+void ge_pad_look(PPCRegister& r1, PPCRegister& r18, PPCRegister& f0, PPCRegister& f11) {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  const uint32_t ax = r1.u32 + 548u, ay = r1.u32 + 556u;
+  const float sx = LDF32(base, ax), sy = LDF32(base, ay);
+  if (REXCVAR_GET(ge_debug_pad_look)) {
+    const float mx = LDF32(base, r1.u32 + 580u), my = LDF32(base, r1.u32 + 588u);
+    static int n = 0, logged = 0;
+    const uint32_t p = LD32(base, GE_BONDVIEW_CUR);
+    if ((n++ % 6) == 0 && logged++ < 3000)
+      REXKRNL_INFO("GEPADLOOK player {} style {} r18 {} look {:.3f} {:.3f} move {:.3f} {:.3f} "
+                   "yaw {:.3f} pitch {:.3f} aim {} crosshair {:.3f} {:.3f}",
+                   LD32(base, 0x82F1FC70u), g_pad_look_style, r18.u32, sx, sy, mx, my,
+                   p ? LDF32(base, p + GE_OFF_CAM_X) : 0.f, p ? LDF32(base, p + GE_OFF_CAM_Y) : 0.f,
+                   p ? LD32(base, p + GE_OFF_AIM_MODE) : 0u, p ? LDF32(base, p + GE_OFF_CH_X) : 0.f,
+                   p ? LDF32(base, p + GE_OFF_CH_Y) : 0.f);
+  }
+  g_pad_look_on = false;
+  if (!REXCVAR_GET(ge_pad_modern_look)) return;
+  if (g_pad_look_style == 1 || g_pad_look_style == 3) return;
+  const uint32_t player = LD32(base, GE_BONDVIEW_CUR);
+  if (!player) return;
+  if (LD32(base, GE_IN_TANK_FLAG) == 1u && LD32(base, GE_PLAYER_TANK_PROP) != 0u) return;
+  g_pad_look_on = true;
+
+  // The game's own look gets nothing from the stick from here on (both paths
+  // to 0x820B9BFC have already loaded the pair into f0 / f11 too).
+  STF32(base, ax, 0.f);
+  STF32(base, ay, 0.f);
+  f0.f64 = 0.0;
+  f11.f64 = 0.0;
+  if (LD32(base, player + GE_OFF_DISABLED) || LD32(base, player + GE_OFF_WATCH)) return;
+
+  // Radial deadzone: inside it nothing, then 0..1 from its edge to the outer
+  // edge, shaped by the response curve (1 = linear).
+  float x = sx / kPadStickMax, y = sy / kPadStickMax;
+  const float mag = std::sqrt(x * x + y * y);
+  const float inner = static_cast<float>(REXCVAR_GET(ge_pad_deadzone));
+  const float outer = std::max(inner + 0.01f, 1.f - static_cast<float>(REXCVAR_GET(ge_pad_outer_deadzone)));
+  const uint32_t aim_mode = LD32(base, player + GE_OFF_AIM_MODE);
+  if (mag > inner) {
+    float t = (std::min(mag, outer) - inner) / (outer - inner);
+    t = std::pow(t, static_cast<float>(REXCVAR_GET(ge_pad_look_curve)));
+    x = x / mag * t;
+    y = y / mag * t;
+    float speed = kPadYawPerSec * kPadFrameSec * static_cast<float>(REXCVAR_GET(ge_pad_look_sens));
+    if (aim_mode == 1) {
+      // Precise aim: slower, and slower again the further the weapon zooms
+      // (the same rule as the mouse, ge_aim_zoom_scaling).
+      speed *= static_cast<float>(REXCVAR_GET(ge_pad_aim_sens));
+      if (REXCVAR_GET(ge_aim_zoom_scaling)) {
+        const float fov = LDF32(base, player + GE_OFF_FOV);
+        if (fov > 0.5f && fov < 60.f) {
+          constexpr float kDegToRad = 3.14159265358979323846f / 180.f;
+          speed *= std::tan(fov * 0.5f * kDegToRad) / std::tan(30.f * kDegToRad);
+        }
+      }
+    }
+    // The game's Look Up/Down option still decides up/down: r18 is 0 for
+    // Upright, where the game's own look raises the pitch with the stick up.
+    const float invert = r18.u32 == 0 ? 1.f : -1.f;
+    STF32(base, player + GE_OFF_CAM_X, LDF32(base, player + GE_OFF_CAM_X) + x * speed);
+    const float pitch = LDF32(base, player + GE_OFF_CAM_Y) +
+                        invert * y * speed * static_cast<float>(REXCVAR_GET(ge_pad_look_sens_y));
+    STF32(base, player + GE_OFF_CAM_Y, std::clamp(pitch, -90.f, 90.f));  // the game's own limits
+  }
+  // Aim mode: the camera turns and the crosshair stays in the middle, so there
+  // is nothing to spring back.
+  if (aim_mode == 1) {
+    STF32(base, player + GE_OFF_CH_X, 0.f);
+    STF32(base, player + GE_OFF_CH_Y, 0.f);
+    STF32(base, player + GE_OFF_GUN_X, 0.f);
+    STF32(base, player + GE_OFF_GUN_Y, 0.f);
+  }
+}
+
+// Later in the same update (0x820BB488, r11 = the player): the game's
+// re-levelling flag. It is set when the game sees no look input, and then eases
+// the pitch back toward level; with modern look the game never sees the look
+// stick, so the view sprang back each time the stick was let go. Keep it off:
+// the pitch stays where the player put it.
+void ge_pad_look_hold_pitch(PPCRegister& r11) {
+  if (!g_pad_look_on) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  const uint32_t player = LD32(base, GE_BONDVIEW_CUR);
+  if (player && player == r11.u32) ST32(base, player + 524u, 0);
 }
 
 
@@ -3060,7 +3382,56 @@ bool ge_is_missing_texture(uint8_t* base, uint32_t tex) {
 }
 }  // namespace
 
+// Egyptian stone pieces (cryptdoor models, see ge_see_through_doors_tick) have
+// only their N64 textures, in both graphics modes. With remastered graphics,
+// SetTexture is given remastered temple textures of the same level instead:
+// the 32x32 sandstone pair becomes the big sandstone blocks, the 64x64 carved
+// panel becomes the carved relief panel. Textures are told apart by a hash of
+// their first 256 bytes of picture data (the same in every load); the temple
+// textures are picked up as the level sets them.
+namespace {
+uint32_t ge_tex_hash(uint8_t* base, const GeTexInfo& t) {
+  uint32_t h = 0x811C9DC5u;
+  for (uint32_t i = 0; i < 256; ++i) h = (h ^ base[t.data + i]) * 0x01000193u;
+  return h;
+}
+}  // namespace
+REXCVAR_DEFINE_BOOL(ge_egypt_stone_textures, true, "Video",
+                    "Egyptian: remastered textures on the stone doors and panels with remastered graphics");
+bool ge_egypt_set_texture(uint8_t* base, PPCRegister& r5) {
+  constexpr uint32_t kSandSmallA = 0x190BEAD6u, kSandSmallB = 0xA3CF8E73u, kPanel = 0x6717A4A1u;
+  constexpr uint32_t kBlocks = 0x854BE3D1u, kRelief = 0x7081B850u;  // remastered temple textures
+  static std::unordered_map<uint32_t, uint32_t> hashes;               // object -> hash (0 = not a candidate)
+  static uint32_t stage_seen = 0, blocks = 0, relief = 0;
+  const uint32_t tex = r5.u32;
+  const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
+  if (stage != stage_seen) {  // a new level: its textures are new objects
+    stage_seen = stage;
+    hashes.clear();
+    blocks = relief = 0;
+  }
+  if (stage != 0x20u || !REXCVAR_GET(ge_egypt_stone_textures)) return false;
+  auto it = hashes.find(tex);
+  if (it == hashes.end()) {
+    const GeTexInfo t = ge_tex_info(base, tex);
+    uint32_t h = 0;
+    const bool is_small = t.width == t.height && (t.width == 32 || t.width == 64);
+    const bool is_big = (t.width == 256 && t.height == 256) || (t.width == 1024 && t.height == 1024);
+    if (t.fmt == 18 && t.data && (is_small || is_big)) h = ge_tex_hash(base, t);
+    it = hashes.emplace(tex, h).first;
+    if (h == kBlocks && !blocks) blocks = tex;
+    if (h == kRelief && !relief) relief = tex;
+  }
+  if (base[0x82F0DF11u] != 0) return false;  // classic graphics: the N64 look
+  const uint32_t h = it->second;
+  const uint32_t to = (h == kSandSmallA || h == kSandSmallB) ? blocks : h == kPanel ? relief : 0;
+  if (!to) return false;
+  r5.u64 = to;
+  return true;
+}
+
 void ge_jungle_set_texture(PPCRegister& r5) {
+  if (r5.u32 && ge_egypt_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   // The level's checker objects (it has two) and the leaf each one becomes.
   struct Swap { uint32_t missing, leaf; };
   static Swap swaps[4];
@@ -3281,11 +3652,16 @@ REXCVAR_DEFINE_STRING(ge_debug_input_file, "", "Debug",
                       "Test-only: text file of pad presses to play back (empty = off)");
 
 int g_test_aim = 0;  // test pipe: "AIM=n" holds aim (left trigger) for n polls
+bool g_test_kill_other = false;
+bool g_test_die = false;  // test pipe: "DIE" kills this PC's player (ge_view_turn_begin)
+int g_test_fire = 0;  // test pipe: "FIRE=n" pulls the right trigger n times (12 polls each)
 
 struct GeScriptPress {
   uint16_t buttons = 0;
   uint8_t lt = 0, rt = 0;
   int16_t lx = 0, ly = 0;
+  int16_t rx = 0, ry = 0;
+  int hold = 6;  // polls the press lasts
 };
 std::deque<GeScriptPress> g_script_queue;
 // Test pads 2-4 (ge_debug_pads): words prefixed "P2:" .. "P4:" go to their
@@ -3344,6 +3720,14 @@ void ge_script_read_new_lines() {
           rex::cvar::SetFlagByName("gpu_native_trace_frame", "-1");
           continue;
         }
+        if (word == "DIE") {  // test: this PC's player dies at its next view turn
+          g_test_die = true;
+          continue;
+        }
+        if (word == "KILLOTHER") {  // test: the other PC's player dies here (as a kill would)
+          g_test_kill_other = true;
+          continue;
+        }
         if (word == "READY") {  // test: toggle ready in the LAN lobby
           ge::TestToggleReady();
           continue;
@@ -3364,6 +3748,10 @@ void ge_script_read_new_lines() {
         if (word.rfind("POINTER=", 0) == 0) {
           if (std::sscanf(word.c_str() + 8, "%f,%f", &g_test_pointer_x, &g_test_pointer_y) == 2)
             g_test_pointer = true;
+          continue;
+        }
+        if (word.rfind("FIRE=", 0) == 0) {  // test: n trigger pulls, alongside any stick hold
+          g_test_fire = std::atoi(word.c_str() + 5) * 12;
           continue;
         }
         if (word.rfind("AIM=", 0) == 0) {  // test: hold aim (left trigger) for n polls
@@ -3403,6 +3791,13 @@ void ge_script_read_new_lines() {
         else if (word == "SDOWN") press.ly = -32767;
         else if (word == "SLEFT") press.lx = -32767;
         else if (word == "SRIGHT") press.lx = 32767;
+        else if (word.rfind("R=", 0) == 0) {  // test: look stick "R=x,y,polls" (s16 values)
+          int x = 0, y = 0, n = 6;
+          if (std::sscanf(word.c_str() + 2, "%d,%d,%d", &x, &y, &n) < 2) continue;
+          press.rx = static_cast<int16_t>(std::clamp(x, -32767, 32767));
+          press.ry = static_cast<int16_t>(std::clamp(y, -32767, 32767));
+          press.hold = std::clamp(n, 1, 6000);
+        }
         else if (word != "WAIT") continue;
         if (pad) g_extra_pads[pad - 1].queue.push_back(press);
         else g_script_queue.push_back(press);
@@ -3422,7 +3817,7 @@ void ge_script_apply(uint8_t* base) {
     } else if (!pad.queue.empty()) {
       pad.current = pad.queue.front();
       pad.queue.pop_front();
-      pad.phase = 6;
+      pad.phase = pad.current.hold;
     }
   }
   if (g_script_phase > 0) {
@@ -3432,7 +3827,7 @@ void ge_script_apply(uint8_t* base) {
   } else if (!g_script_queue.empty()) {
     g_script_current = g_script_queue.front();
     g_script_queue.pop_front();
-    g_script_phase = 6;
+    g_script_phase = g_script_current.hold;
     REXKRNL_INFO("GESCRIPT press buttons={:04X} lt={} rt={} menu={}", g_script_current.buttons,
                  g_script_current.lt, g_script_current.rt, LD32(base, 0x8272B35Cu));
   }
@@ -3443,6 +3838,8 @@ void ge_script_apply(uint8_t* base) {
     if (g_script_current.rt) base[GE_PAD0 + 3] = g_script_current.rt;
     if (g_script_current.lx) ST16(base, GE_PAD0 + 4, static_cast<uint16_t>(g_script_current.lx));
     if (g_script_current.ly) ST16(base, GE_PAD0 + 6, static_cast<uint16_t>(g_script_current.ly));
+    if (g_script_current.rx) ST16(base, GE_PAD0 + 8, static_cast<uint16_t>(g_script_current.rx));
+    if (g_script_current.ry) ST16(base, GE_PAD0 + 10, static_cast<uint16_t>(g_script_current.ry));
   }
 }
 
@@ -3464,7 +3861,8 @@ extern "C" REX_FUNC(sub_824082E8) {
     base[state + 7] = p.rt;
     ST16(base, state + 8, static_cast<uint16_t>(p.lx));
     ST16(base, state + 10, static_cast<uint16_t>(p.ly));
-    ST32(base, state + 12, 0);  // right stick
+    ST16(base, state + 12, static_cast<uint16_t>(p.rx));  // right stick
+    ST16(base, state + 14, static_cast<uint16_t>(p.ry));
     ctx.r3.u64 = 0;             // ERROR_SUCCESS
     return;
   }
@@ -3969,28 +4367,155 @@ void ge_watch_mouse(uint8_t* base) {
 // the game starts the fade at once (fade timer +44 goes from -1 to 0, then up to
 // 90 = gone), so bodies vanished after about a second and a half. They now lie
 // for ge_body_seconds first: the timer counts up from below -1 while they lie.
-// 10 s, not longer: levels refill a guard slot (with reinforcements) only once
-// its body is gone, so a minute held reinforcements back.
+// Two things wait for a body to be gone, so lying bodies must not hold them back:
+// - Mission scripts: if_chr_does_not_exist (AI command 0x31) is true only once a
+//   character has died AND faded. Objectives, Baron Samedi's three lives in
+//   Egyptian, Trevelyan in Cradle and some respawns wait on it (issues #13, #19).
+//   Every character a stage's scripts test that way fades at once, as stock.
+// - Reinforcements: a guard spawns only while 3 guard slots are free, and a body
+//   holds its slot. When free slots run short, the oldest body starts fading.
 REXCVAR_DEFINE_INT32(ge_body_seconds, 10, "Game", "Seconds a dead guard stays before fading");
+// The game spawns a guard only with >= 3 free slots; keep 2 spare for bursts.
+REXCVAR_DEFINE_INT32(ge_body_free_slots, 5, "Debug", "Free guard slots kept by fading the oldest body");
+namespace {
+constexpr uint32_t kSetupPtr = 0x82F30398u;  // current stage setup; +0x14 = AI list table {list, id}
+constexpr uint32_t kChrSlots = 0x830612F4u;  // guard slots (0x2A4 bytes each), count at +4
+constexpr uint32_t kChrSize = 0x2A4u;
+// AI command lengths (n64decomp bondaicommands.h); 0xAD is a zero-terminated text.
+constexpr uint8_t kAiLen[256] = {
+    2, 2, 2, 1, 1, 4, 3, 1, 1, 1, 9, 2, 1, 1, 2, 2,
+    2, 2, 2, 2, 6, 6, 6, 6, 4, 4, 2, 5, 3, 1, 3, 3,
+    2, 1, 1, 2, 4, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 2,
+    3, 3, 2, 1, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 2, 2, 2, 4, 2, 2, 3, 3, 3, 3, 4, 4, 7, 7, 5,
+    5, 4, 6, 6, 5, 4, 3, 3, 4, 3, 3, 3, 3, 3, 2, 2,
+    2, 2, 2, 2, 3, 4, 2, 2, 4, 3, 3, 3, 4, 3, 3, 3,
+    3, 3, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 4, 4, 3, 3,
+    3, 2, 2, 2, 3, 2, 2, 2, 2, 3, 2, 3, 2, 2, 2, 3,
+    3, 2, 2, 2, 2, 2, 3, 3, 3, 4, 5, 5, 6, 5, 5, 6,
+    6, 6, 7, 6, 6, 7, 6, 6, 7, 2, 3, 3, 4, 50, 1, 1,
+    1, 1, 2, 5, 5, 1, 1, 3, 1, 1, 2, 4, 4, 12, 11, 9,
+    8, 5, 3, 3, 4, 5, 6, 6, 6, 2, 5, 2, 5, 5, 2, 2,
+    4, 2, 1, 1, 3, 6, 4, 2, 1, 5, 1, 1, 2, 1, 1, 2,
+    3, 3, 4, 2, 2, 3, 5, 2, 2, 1, 1, 2, 1, 1, 13, 1,
+    2, 2, 3, 2, 4, 2, 1, 3, 3, 1, 1, 1, 2, 0, 0, 0};
+std::array<bool, 256> g_scripted_chrs{};
+uint32_t g_scripted_table = 0;  // the AI list table g_scripted_chrs was read from
+std::vector<std::pair<uint32_t, int>> g_fading_for_slot;  // bodies we started fading, frames left
+// Bodies lying on our timer: chr -> g_body_tick when ge_corpse_linger last kept it.
+// +44 is not a timer while a guard lives, so only bodies seen here count.
+std::unordered_map<uint32_t, uint32_t> g_lying;
+uint32_t g_body_tick = 0;
+
+bool in_ram(uint32_t a) { return a >= 0x40000000u && a < 0x9F000000u; }
+
+// Reads every AI list of the current stage and notes the characters tested
+// with if_chr_does_not_exist. Redone when the stage's setup changes.
+void scan_scripted_chrs(uint8_t* base) {
+  const uint32_t setup = LD32(base, kSetupPtr);
+  const uint32_t table = in_ram(setup) ? LD32(base, setup + 0x14u) : 0u;
+  if (table == g_scripted_table) return;
+  g_scripted_table = table;
+  g_scripted_chrs.fill(false);
+  if (!in_ram(table)) return;
+  int lists = 0, found = 0;
+  for (uint32_t e = table; lists < 512; e += 8u, ++lists) {
+    uint32_t o = LD32(base, e);
+    if (!in_ram(o)) break;
+    for (int n = 0; n < 100000; ++n) {
+      const uint8_t c = base[o];
+      if (c == 0x04u) break;  // end of list
+      if (c == 0xADu) {       // debug text
+        int k = 1;
+        while (k < 256 && base[o + k] != 0) ++k;
+        o += k + 1;
+        continue;
+      }
+      if (kAiLen[c] == 0) {
+        REXKRNL_WARN("GEBODIES unknown AI command {:02X} at {:08X}", c, o);
+        break;
+      }
+      if (c == 0x31u && base[o + 1] < 0xF0u && !g_scripted_chrs[base[o + 1]]) {
+        g_scripted_chrs[base[o + 1]] = true;
+        ++found;
+      }
+      o += kAiLen[c];
+    }
+  }
+  REXKRNL_INFO("GEBODIES stage {}: {} AI lists, {} characters fade at once", LD32(base, GE_CURRENT_STAGE),
+               lists, found);
+}
+}  // namespace
+
+// Called each frame (input poll): when fewer than ge_body_free_slots guard slots
+// are free, the oldest lying body starts its fade so reinforcements can come.
+void ge_corpse_slots_tick(uint8_t* base) {
+  scan_scripted_chrs(base);
+  const uint32_t slots = LD32(base, kChrSlots);
+  const uint32_t count = LD32(base, kChrSlots + 4u);
+  if (!in_ram(slots) || count == 0 || count > 200) {
+    g_fading_for_slot.clear();
+    return;
+  }
+  ++g_body_tick;
+  int free_slots = 0;
+  for (uint32_t i = 0; i < count; ++i)
+    if (LD32(base, slots + i * kChrSize + 0x1Cu) == 0) ++free_slots;  // no model: free
+  uint32_t oldest = 0;
+  int32_t oldest_t = INT32_MIN;
+  for (auto it = g_lying.begin(); it != g_lying.end();) {
+    const uint32_t chr = it->first;
+    const int32_t t = static_cast<int32_t>(LD32(base, chr + 44u));
+    if (g_body_tick - it->second > 3u || LD32(base, chr + 0x1Cu) == 0 || t > -2) {
+      it = g_lying.erase(it);
+      continue;
+    }
+    if (t > oldest_t) {  // our timer counts up towards -1: the highest lay longest
+      oldest_t = t;
+      oldest = chr;
+    }
+    ++it;
+  }
+  int pending = 0;  // bodies already fading for a slot: their slots come free soon
+  for (auto it = g_fading_for_slot.begin(); it != g_fading_for_slot.end();) {
+    if (LD32(base, it->first + 0x1Cu) == 0 || --it->second <= 0) {
+      it = g_fading_for_slot.erase(it);
+    } else {
+      ++pending;
+      ++it;
+    }
+  }
+  if (oldest && free_slots + pending < REXCVAR_GET(ge_body_free_slots)) {
+    REXKRNL_INFO("GEBODIES {} guard slots free: chr {} fades now", free_slots + pending,
+                 static_cast<int16_t>(LD16(base, oldest)));
+    ST32(base, oldest + 44u, 0u);  // start the stock fade (90 frames)
+    g_fading_for_slot.emplace_back(oldest, 180);
+    g_lying.erase(oldest);
+  }
+}
+
 bool ge_corpse_linger(PPCRegister& r3) {
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   const uint32_t chr = r3.u32;
   const int32_t t = static_cast<int32_t>(LD32(base, chr + 44u));
   if (t >= 0) return false;  // fading: the game's own code
-  // Cradle's Trevelyan (stage 41, chr 0) fades at once: if he's killed rather
-  // than shot off the platform, the mission ends only after his body is gone
-  // (if_chr_does_not_exist 00), so a lingering body held the ending back by a
-  // minute and players thought it never ended (issue #13).
-  if (LD32(base, GE_CURRENT_STAGE) == 41u && static_cast<int16_t>(LD16(base, chr)) == 0) return false;
+  const int16_t num = static_cast<int16_t>(LD16(base, chr));
+  if (num >= 0 && num < 256 && g_scripted_chrs[num]) {  // a script waits for it
+    if (t == -1) REXKRNL_INFO("GEBODIES chr {} died: a script waits for it, fades at once", num);
+    return false;
+  }
   const int32_t linger = std::clamp(REXCVAR_GET(ge_body_seconds), 0, 600) * 60;
   if (t == -1) {  // just died
+    REXKRNL_INFO("GEBODIES chr {} died: lies {} s", num, linger / 60);
     if (linger == 0) return false;
     ST32(base, chr + 44u, static_cast<uint32_t>(-2 - linger));
+    g_lying[chr] = g_body_tick;
     return true;
   }
   const int32_t clock = static_cast<int32_t>(LD32(base, 0x82F1E710u));  // frames this tick
   const int32_t next = t + std::max(clock, 1);
   ST32(base, chr + 44u, static_cast<uint32_t>(next >= -1 ? 0 : next));
+  g_lying[chr] = g_body_tick;
   return true;
 }
 
@@ -4334,6 +4859,353 @@ void ge_stan_edge_tick(uint8_t* base) {
     if (LD16(base, e.addr) != want) ST16(base, e.addr, want);
   }
 }
+// See-through door models (issue #19). Some of Rare's converted N64 door models
+// store vertex alpha 0 (some 0x3F/0x40) and near-black colours. The N64 ignored
+// that alpha; the 360 prop shader multiplies the output alpha by it and blends,
+// so those parts drew nothing while their collision worked:
+// - Egyptian's stone models cryptdoor1a/2a/2b/3/4: the secret doors, the panels
+//   over the four autoguns around the golden gun, the golden gun's pedestal
+//   ("invisible walls", missing textures).
+// - doordest2 (model 0x99, multiplayer Frigate): the door's back drew nothing,
+//   so it looked one-sided.
+// Their vertex buffers are copies of the file's vertex block in physical memory:
+// find each block by the bytes in the player's own file and make the broken
+// vertices opaque. Both graphics modes draw these blocks, so their colour follows
+// the mode and is redone when it changes. Vertices that were opaque keep theirs.
+namespace {
+struct SeeThroughModel {
+  const char* rel;  // under assets
+  uint32_t size;    // stock file size, so other data is left alone
+  uint32_t offset;  // vertex block in the file (24-byte vertices, colour A, B, G, R at +20)
+  uint32_t count;
+  bool stone;       // Egyptian stone (colour per graphics mode) or the Frigate door
+};
+constexpr SeeThroughModel kSeeThroughModels[] = {
+    {"files/original/prop/cryptdoor1a/default.bin", 31704, 0x708, 24, true},
+    {"files/new/prop/cryptdoor1a/default.bin", 31676, 0x6F4, 24, true},
+    {"files/original/prop/cryptdoor2a/default.bin", 31704, 0x708, 24, true},
+    {"files/new/prop/cryptdoor2a/default.bin", 31676, 0x6F4, 24, true},
+    {"files/original/prop/cryptdoor2b/default.bin", 31704, 0x708, 24, true},
+    {"files/new/prop/cryptdoor2b/default.bin", 31676, 0x6F4, 24, true},
+    {"files/original/prop/cryptdoor3/default.bin", 41072, 0x84C, 48, true},
+    {"files/new/prop/cryptdoor3/default.bin", 41044, 0x834, 48, true},
+    {"files/original/prop/cryptdoor4/default.bin", 22284, 0x5B8, 24, true},
+    {"files/new/prop/cryptdoor4/default.bin", 22268, 0x5AC, 24, true},
+    {"files/original/prop/doordest2/default.bin", 72320, 0xE7C, 52, false},
+    {"files/new/prop/doordest2/default.bin", 72280, 0xE58, 52, false},
+};
+constexpr uint32_t kVertexStride = 24u;
+
+std::filesystem::path ge_assets_root() {
+  std::filesystem::path root = rex::filesystem::GetExecutableFolder();
+  std::string name = root.filename().string();
+  for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (name == "runtime") root = root.parent_path();  // release: resources\runtime -> resources\assets
+  return root / "assets";
+}
+
+// The stock vertex blocks (read once from the player's files; empty if a file differs).
+const std::vector<std::vector<uint8_t>>& see_through_blocks() {
+  static std::vector<std::vector<uint8_t>> blocks;
+  static bool read = false;
+  if (read) return blocks;
+  read = true;
+  const std::filesystem::path root = ge_assets_root();
+  for (const SeeThroughModel& m : kSeeThroughModels) {
+    std::vector<uint8_t> block;
+    std::error_code ec;
+    const std::filesystem::path p = root / m.rel;
+    if (std::filesystem::file_size(p, ec) == m.size && !ec) {
+      if (FILE* f = _wfopen(p.c_str(), L"rb")) {
+        block.resize(m.count * kVertexStride);
+        if (std::fseek(f, static_cast<long>(m.offset), SEEK_SET) != 0 ||
+            std::fread(block.data(), 1, block.size(), f) != block.size())
+          block.clear();
+        std::fclose(f);
+      }
+    }
+    if (block.empty()) REXKRNL_WARN("GEDOORS {} not as expected: left alone", m.rel);
+    blocks.push_back(std::move(block));
+  }
+  return blocks;
+}
+
+// Blocks patched since the stage loaded: guest address, model index.
+std::vector<std::pair<uint32_t, size_t>> g_see_through_found;
+
+// Makes the broken vertices of a found block opaque in the colour for the mode.
+// Egyptian stone, classic graphics: from Rare's per-face value (0x00-0x33), as
+// 0xE0 - 2x with a slightly cool tint, which matches N64 footage: the carved
+// panels darker blue-grey, the plain sides lighter.
+// Remastered (with the temple textures swapped in): a flat warm stone grey.
+// The Frigate door: the grey of its other side. Which vertices were broken
+// comes from the stock block.
+void see_through_colour(uint8_t* base, const std::pair<uint32_t, size_t>& f, bool classic) {
+  const auto& stock = see_through_blocks()[f.second];
+  const SeeThroughModel& m = kSeeThroughModels[f.second];
+  uint8_t* q = base + f.first;
+  for (size_t v = 0; v < stock.size(); v += kVertexStride) {
+    if (stock[v + 20] >= 0x80) continue;
+    // Still our block (the game may have reused the memory): position unchanged.
+    if (std::memcmp(q + v, stock.data() + v, 12) != 0) return;
+    uint8_t bgr[3] = {0xA0, 0xA0, 0xA0};
+    if (m.stone && classic) {
+      constexpr int tint[3] = {255, 240, 224};  // B, G, R: slightly cool, like the N64's
+      for (int c = 0; c < 3; ++c)
+        bgr[c] = static_cast<uint8_t>(std::clamp(0xE0 - stock[v + 21 + c] * 2, 0, 255) * tint[c] / 255);
+    } else if (m.stone) {
+      const uint8_t grey[3] = {0x70, 0x7C, 0x88};
+      std::memcpy(bgr, grey, 3);
+    }
+    q[v + 20] = 0xFF;
+    std::memcpy(q + v + 21, bgr, 3);
+  }
+}
+
+// Scans [from, to) of the 0xA0000000 physical view (16-byte steps) for the
+// stock blocks and patches them; a block may run on past `to`. Returns how
+// many blocks it changed. The whole view is 512 MB: done in one go it held the
+// game thread ~200 ms (a stutter after every graphics switch), so the tick
+// below scans it a slice per frame.
+int see_through_patch_range(uint8_t* base, bool classic, uint8_t* from, uint8_t* to) {
+  const auto& blocks = see_through_blocks();
+  uint32_t firsts[std::size(kSeeThroughModels)] = {};
+  bool lead[256] = {};  // quick reject: the low byte of any block's first word
+  bool any = false;
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    if (blocks[i].empty()) continue;
+    std::memcpy(&firsts[i], blocks[i].data(), 4);
+    lead[firsts[i] & 0xFF] = true;
+    any = true;
+  }
+  if (!any) return 0;
+  int changed = 0;
+  uint8_t* lo = base + 0xA0000000ull;
+  uint8_t* hi = base + 0xC0000000ull;
+  for (uint8_t* p = from; p < to;) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
+    uint8_t* end = std::min(static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize, hi);
+    const DWORD prot = mbi.Protect & 0xFF;
+    // Read-only pages here are the GPU caches' write watches: a store into them is
+    // caught and invalidates the cached copy, exactly as for the game's own stores.
+    const bool readable = mbi.State == MEM_COMMIT &&
+                          (prot == PAGE_READWRITE || prot == PAGE_READONLY || prot == PAGE_EXECUTE_READWRITE ||
+                           prot == PAGE_EXECUTE_READ || prot == PAGE_WRITECOPY);
+    if (readable) {
+      uint8_t* first = lo + ((p - lo + 15) & ~uintptr_t(15));
+      uint8_t* stop = std::min(end, to);
+      for (uint8_t* q = first; q < stop && q + 4 <= end; q += 16) {
+        if (!lead[*q]) continue;
+        uint32_t w;
+        std::memcpy(&w, q, 4);
+        for (size_t i = 0; i < blocks.size(); ++i) {
+          const auto& b = blocks[i];
+          if (b.empty() || w != firsts[i] || q + b.size() > end || std::memcmp(q, b.data(), b.size()) != 0)
+            continue;
+          const uint32_t at = static_cast<uint32_t>(q - base);
+          const bool known = std::any_of(g_see_through_found.begin(), g_see_through_found.end(),
+                                         [&](const auto& f) { return f.first == at; });
+          if (!known) g_see_through_found.emplace_back(at, i);
+          see_through_colour(base, {at, i}, classic);
+          ++changed;
+          break;
+        }
+      }
+    }
+    p = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+  }
+  return changed;
+}
+}  // namespace
+
+// Each frame (input poll): look for the blocks soon after a stage loads (and once
+// more after a graphics mode switch), and recolour them when the mode changes.
+// A look is a pass over the physical view, 16 MB per frame (32 frames).
+void ge_see_through_doors_tick(uint8_t* base) {
+  static uint32_t frames = 0, last_setup = 0;
+  static int toggle_wait = -1;
+  static uint8_t last_classic = 0xFF;
+  static uint8_t* cursor = nullptr;  // the pass in progress (nullptr: none)
+  static bool again = false;         // another pass asked for during this one
+  static int pass_changed = 0;
+  constexpr size_t kSlice = 16u << 20;
+  if (LD32(base, GE_CURRENT_STAGE) == GE_TITLE_STAGE) {
+    last_setup = 0;
+    g_see_through_found.clear();
+    cursor = nullptr;
+    again = false;
+    return;
+  }
+  const uint32_t setup = LD32(base, 0x82F30398u);
+  if (setup != last_setup) {
+    last_setup = setup;
+    frames = 0;
+    g_see_through_found.clear();
+    cursor = nullptr;
+    again = false;
+  }
+  const uint8_t classic = base[0x82F0DF11u];  // old graphics flag (1 = classic)
+  if (classic != last_classic) {
+    if (last_classic != 0xFF) {
+      for (const auto& f : g_see_through_found) see_through_colour(base, f, classic != 0);
+      toggle_wait = 10;
+    }
+    last_classic = classic;
+  }
+  ++frames;
+  bool scan = frames == 2 || frames == 30 || frames == 120;
+  if (toggle_wait >= 0 && toggle_wait-- == 0) scan = true;
+  uint8_t* lo = base + 0xA0000000ull;
+  uint8_t* hi = base + 0xC0000000ull;
+  if (scan) {
+    if (cursor) again = true;
+    else cursor = lo, pass_changed = 0;
+  }
+  if (!cursor) return;
+  uint8_t* next = cursor + std::min<size_t>(kSlice, size_t(hi - cursor));
+  pass_changed += see_through_patch_range(base, classic != 0, cursor, next);
+  cursor = next;
+  if (cursor < hi) return;
+  if (pass_changed) REXKRNL_INFO("GEDOORS {} see-through door blocks made solid", pass_changed);
+  cursor = again ? lo : nullptr;
+  again = false;
+  pass_changed = 0;
+}
+
+// End credits jungle backdrop (stage 0x36): the wall around the clearing is six
+// rings textured with dark jungle foliage. The background's command list draws
+// them with material 0x4702 (blended, no depth write), whose pixel shader takes
+// its alpha from the texture's blue channel. These foliage textures have almost
+// no blue, so the rings came out ~3% opaque and the olive clear colour showed
+// through as a flat wall (both renderers, both graphics modes; the N64 shows the
+// foliage). Draw those rings with the ground's opaque material 0x4703 and depth
+// write on. Only the credits background's own list is changed: its 0x4702 op is
+// found as the one 0x1BC bytes after the list's first op (state 0x148 = 0),
+// as in both endofgamejungle files. The list is read each frame, so the edit
+// applies at once. Searched in 16 MB slices after the stage loads.
+namespace {
+int credits_backdrop_patch_range(uint8_t* base, uint8_t* from, uint8_t* to) {
+  static const uint8_t kXlu[16] = {0x00, 0x08, 0x1A, 0x00, 0x00, 0x00, 0x47, 0x02,
+                                   0x00, 0x0C, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x50};
+  static const uint8_t kFirst[8] = {0x00, 0x0C, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x48};
+  uint8_t* const lo = base + 0x40000000ull;
+  int changed = 0;
+  for (uint8_t* p = from; p < to;) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
+    uint8_t* end = std::min(static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize, to);
+    const DWORD prot = mbi.Protect & 0xFF;
+    const bool writable = mbi.State == MEM_COMMIT && (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE);
+    if (writable) {
+      uint8_t* q = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p) + 3) & ~uintptr_t(3));
+      for (; q + 48 <= end; q += 4) {
+        if (q[2] != 0x1A || q[1] != 0x08 || std::memcmp(q, kXlu, 16) != 0) continue;
+        if (q - 0x1BC < lo || std::memcmp(q - 0x1BC, kFirst, 8) != 0) continue;
+        const uint32_t at = static_cast<uint32_t>(q - base);
+        ST32(base, at + 4u, 0x4703u);   // opaque background material
+        ST32(base, at + 16u, 1u);       // depth write on
+        ++changed;
+      }
+    }
+    p = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+  }
+  return changed;
+}
+}  // namespace
+
+void ge_credits_backdrop_tick(uint8_t* base) {
+  static uint32_t frames = 0;
+  static uint8_t* cursor = nullptr;
+  static int found = 0;
+  constexpr size_t kSlice = 16u << 20;
+  if (LD32(base, GE_CURRENT_STAGE) != 0x36u) {
+    frames = 0;
+    cursor = nullptr;
+    return;
+  }
+  uint8_t* const lo = base + 0x40000000ull;
+  uint8_t* const hi = base + 0x50000000ull;
+  ++frames;  // passes at 2, 60 and 180 frames in case the background loads late
+  if (!cursor && (frames == 2 || frames == 60 || frames == 180)) cursor = lo, found = 0;
+  if (!cursor) return;
+  uint8_t* next = cursor + std::min<size_t>(kSlice, size_t(hi - cursor));
+  found += credits_backdrop_patch_range(base, cursor, next);
+  cursor = next;
+  if (cursor < hi) return;
+  cursor = nullptr;
+  if (found) REXKRNL_INFO("GECE credits jungle: {} backdrop lists drawn opaque", found);
+}
+
+// Silo: the two missiles (model 93 on bound pads 10032/10033) reach up through
+// the walkway rooms around their shafts, but the level has no portals between
+// those rooms and the shafts, so each missile is only listed in its shaft's
+// rooms and is culled while seen from the walkways (issue #18; the BeanTools
+// Silo data adds those portals instead). List the walkway rooms on the missiles
+// too: prop +0x30 holds up to 7 room ids ended by 0xFF.
+// Egyptian: the golden gun's glass case is four sliding glass doors (model
+// 0x146, doorwin) that drop into the stone pedestal. The 360 draws props with
+// blending, so the pedestal doesn't hide the glass inside it: lowered, the
+// panels stood just above the top and showed through the pedestal's sides.
+// While all four are down (at least 90% of their travel), their draws are
+// skipped (ge_model_draw_fixes), as the N64's pedestal hid them.
+bool g_egypt_glass_down = false;
+void ge_egypt_glass_tick(uint8_t* base) {
+  static int countdown = 0;
+  if (LD32(base, GE_CURRENT_STAGE) != 0x20u) {
+    g_egypt_glass_down = false;
+    return;
+  }
+  if (--countdown > 0) return;
+  countdown = 4;
+  const uint32_t player = LD32(base, GE_PLAYER_PTR);
+  const uint32_t start = player ? LD32(base, player + 0x1ACu) : 0u;
+  if (!start) return;
+  uint32_t prop = start;
+  for (int n = 0; n < 4096 && LD32(base, prop + 0x28u); ++n) prop = LD32(base, prop + 0x28u);
+  int glass = 0, down = 0;
+  for (int n = 0; prop && n < 4096; ++n, prop = LD32(base, prop + 0x2Cu)) {
+    if (base[prop] != 2u) continue;  // doors only
+    const uint32_t obj = LD32(base, prop + 8u);
+    if (!obj || LD16(base, obj + 4u) != 0x146u) continue;
+    ++glass;
+    float max_frac, frac;
+    const uint32_t mf = LD32(base, obj + 0x84u), f = LD32(base, obj + 0xB4u);
+    std::memcpy(&max_frac, &mf, 4);
+    std::memcpy(&frac, &f, 4);
+    if (max_frac > 0.f && frac >= 0.9f * max_frac) ++down;
+  }
+  g_egypt_glass_down = glass > 0 && down == glass;
+}
+
+void ge_silo_missile_rooms_tick(uint8_t* base) {
+  if (LD32(base, GE_CURRENT_STAGE) != 0x14u) return;
+  const uint32_t player = LD32(base, GE_PLAYER_PTR);
+  const uint32_t start = player ? LD32(base, player + 0x1ACu) : 0u;
+  if (!start) return;
+  // Active props are a list (prev +0x28, next +0x2C) that holds Bond.
+  uint32_t prop = start;
+  for (int n = 0; n < 4096 && LD32(base, prop + 0x28u); ++n) prop = LD32(base, prop + 0x28u);
+  for (int n = 0; prop && n < 4096; ++n, prop = LD32(base, prop + 0x2Cu)) {
+    if (base[prop] != 1u) continue;  // objects only
+    const uint32_t obj = LD32(base, prop + 8u);
+    if (!obj || LD16(base, obj + 4u) != 93u) continue;
+    const uint16_t pad = LD16(base, obj + 6u);
+    std::string_view add;  // walkway room ids
+    if (pad == 10032u) add = std::string_view("\x1A\x1B\x1E", 3);  // shaft room 25 (by the start): 26, 27, 30
+    else if (pad == 10033u) add = std::string_view("\x11\x12", 2);  // shaft room 15: 17, 18
+    else continue;
+    uint8_t* rooms = base + prop + 0x30u;
+    int count = 0;
+    while (count < 7 && rooms[count] != 0xFFu) ++count;
+    for (const char c : add) {
+      const uint8_t room = static_cast<uint8_t>(c);
+      if (count >= 7 || std::memchr(rooms, room, count)) continue;
+      rooms[count++] = room;
+      rooms[count] = 0xFFu;
+    }
+  }
+}
 // Frigate multiplayer: five doors, at (+-206, -569), (-206, -2075) and the
 // balconies (+-597, -158), were locked (key 0x80), most of them missing the
 // open-away-from-player flag every other door has, and used door model 0x99,
@@ -4348,6 +5220,31 @@ void ge_frigate_mp_doors(uint8_t* base) {
     ST32(base, door + 8u, LD32(base, door + 8u) | 0x08000000u);
     ST32(base, door + 0x9Cu, 0u);
   }
+}
+// End credits jungle (stage 0x36, background endofgamejungle): the setup places
+// 22 plants and palm trees (models 109 palm, 111 plant2b, 316 plant2, 317 plant3)
+// around Bond and Natalya, all with flags2 0x00010000 ("always visible, in
+// front"). N64 draws such objects in the alpha pass with the z-buffer off. XBLA
+// moved that test to a new third argument of the object draw (sub_820D9F30):
+// the room passes (sub_820CCD30) always pass 0, and the only caller that passes 1
+// (sub_82188B48) handles fading objects (alpha < 255) only. So solid objects with
+// the flag are never drawn and the credits show bare ground and the backdrop.
+// Clear the flag in the credits setup's own records (0x80 bytes each, copied
+// when the stage loads): the plants then draw as ordinary objects, depth-tested.
+void ge_credits_jungle_plants(uint8_t* base) {
+  constexpr uint32_t kFirst = 0x82D45BB8u;  // first of the credits setup's 22 objects
+  int fixed = 0;
+  for (uint32_t i = 0; i < 22u; ++i) {
+    const uint32_t rec = kFirst + i * 0x80u;
+    const uint16_t model = LD16(base, rec + 4u);
+    if ((LD32(base, rec) & 0xFFu) != 3u) break;  // standard object records only
+    if (model != 109u && model != 111u && model != 316u && model != 317u) break;
+    const uint32_t flags2 = LD32(base, rec + 12u);
+    if (!(flags2 & 0x00010000u)) continue;
+    ST32(base, rec + 12u, flags2 & ~0x00010000u);
+    ++fixed;
+  }
+  if (fixed) REXKRNL_INFO("GECE credits jungle: {} plants and palms made drawable", fixed);
 }
 }  // namespace
 
@@ -4411,9 +5308,15 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
     ge_apply_ce_data_patches(base);
     ge::ApplyPortraitTable(base);  // ge_portraits.cpp: picture numbers in that list
     ge_frigate_mp_doors(base);
+    ge_credits_jungle_plants(base);
     REXKRNL_INFO("GECE community data bug-fixes applied");
   }
   ge_stan_edge_tick(base);
+  ge_silo_missile_rooms_tick(base);
+  ge_corpse_slots_tick(base);
+  ge_see_through_doors_tick(base);
+  ge_egypt_glass_tick(base);
+  ge_credits_backdrop_tick(base);
 
   // Skip the boot screen that jokes about the Nintendo logo (menu 2, drawn by
   // sub_820ED378). The current menu is at 0x8272B35C and a requested change at
@@ -4466,7 +5369,15 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   ge_start_mouse_once();
   ge_start_dam_spike_fix_once(base);
   if (REXCVAR_GET(ge_mouselook_enable) || REXCVAR_GET(ge_gyro_mode) != "off")
-    ge_mouse_camera(base);
+    ge_mouse_camera(base);  // with Mouse Look off: the gyro alone, the mouse left out
+  if (!REXCVAR_GET(ge_mouselook_enable)) {
+    // #21: Mouse Look switched off mid-run. Forget where the mouse left the
+    // menu crosshair; otherwise ge_menu_cursor_restore_jump (run from the
+    // game's own crosshair clamp) kept pulling it back there, so the
+    // controller could not move it more than a few units and the menus were
+    // stuck until a restart.
+    g_menu_ptr.last = {-1, -1};
+  }
 
   ge_script_apply(base);
   ge_watch_mouse(base);
@@ -4488,6 +5399,10 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   if (g_test_aim > 0) {
     --g_test_aim;
     base[GE_PAD0 + 2] = 0xFF;
+  }
+  if (g_test_fire > 0) {
+    --g_test_fire;
+    if (g_test_fire % 12 >= 8) base[GE_PAD0 + 3] = 0xFF;
   }
   ge_sniper_aim_tick(base);
   if (REXCVAR_GET(ge_keyboard_enable) && ge_input_active()) {
@@ -4584,6 +5499,67 @@ namespace { constexpr uint32_t GE_NET_FLAG = 0x830CAEA0u; }  // byte: !=0 = netw
 void ge_lan_default_layout(PPCRegister& r11) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
   if (base[GE_NET_FLAG] != 0) r11.u64 = 3;
+}
+
+// The frame's draw loops (sub_8209EC28: scene pass, then HUD pass) run for
+// every player in the match, also another PC's player, who has no view here
+// (sub_820CAB70 sets player+8528 = -1 when the layout has fewer views than
+// players and the player is not local). The game places that view off screen
+// (sub_820B2EE8: y = 1000), where the 360 clips it; the native renderer draws
+// with a full-screen viewport, so the other player's picture covered this
+// PC's own every frame (issue #22: flicker, "the same spawn"). Each turn of
+// both loops is marked (0x8209EC94 / 0x8209EE7C, after sub_820C9B40 picks the
+// player) and unmarked at its end (0x8209EDFC / 0x8209EEDC); native_draw drops
+// draws while marked. The frame's later overlay loop in sub_82188D50 (screen
+// tint and death fade per player) is marked the same way (0x82189328 /
+// 0x8218937C). Clears and game logic are untouched.
+namespace ge { bool g_hidden_view = false; }
+void ge_view_turn_begin() {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  const uint32_t player = LD32(base, 0x82F1FAACu);  // current player
+  ge::g_hidden_view = base[GE_NET_FLAG] != 0 && player != 0 &&
+                      static_cast<int32_t>(LD32(base, player + 8528u)) == -1;
+  if (g_test_die && player != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == 0 &&
+      LD32(base, player + 480u) == 0) {  // test only: health 0, then the game's death routine
+    g_test_die = false;
+    STF32(base, player + 484u, 0.f);
+    STF32(base, player + 488u, 0.f);
+    const PPCContext saved = *ctx;
+    sub_820BEBD0(*ctx, base);
+    *ctx = saved;
+  }
+  if (g_test_kill_other && ge::g_hidden_view && LD32(base, player + 480u) == 0) {
+    g_test_kill_other = false;
+    STF32(base, player + 484u, 0.f);
+    STF32(base, player + 488u, 0.f);
+    const PPCContext saved = *ctx;
+    sub_820BEBD0(*ctx, base);
+    *ctx = saved;
+  }
+}
+void ge_view_turn_end() { ge::g_hidden_view = false; }
+
+// After the scene loop (0x8209EE08: sub_82099CD0 / sub_821974B8) and after the
+// overlay loop (0x82189388) the game runs a full-screen effects pass (screen
+// tint, death red, fade to black) for whichever player its loop handled last. In a LAN match that
+// is often the other PC's player; the 360 clips its tint to that player's
+// off-screen view, the native renderer draws it over this PC's whole screen
+// (issue #22: the killer saw the victim's death screen until they respawned).
+// In a network match the pass is given this PC's own player instead, as
+// sub_820C9B40 would select it. Local games are untouched.
+void ge_lan_effects_player() {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  if (base[GE_NET_FLAG] == 0) return;
+  const uint32_t current = LD32(base, 0x82F1FAACu);
+  if (current == 0 || static_cast<int32_t>(LD32(base, current + 8528u)) != -1) return;
+  for (uint32_t i = 0; i < 4; ++i) {
+    const uint32_t p = LD32(base, 0x82F1FA98u + i * 4);
+    if (p == 0 || static_cast<int32_t>(LD32(base, p + 8528u)) == -1) continue;
+    ST32(base, 0x82F1FAACu, p);                  // current player
+    ST32(base, 0x82F1FC70u, i);                  // its index
+    ST32(base, 0x82F1FC74u, 0x82F1FAB0u + i * 112);  // its slot record
+    return;
+  }
 }
 
 // disable_doors_autoclosing_on_mp @0x820E4F1C (after `lwz r11,0xE8(r30)` loads
@@ -4954,11 +5930,340 @@ bool model_has_own_head(const char* guest_path) {
   cache.emplace(guest_path, own_head);
   return own_head;
 }
+
+// The pause watch arm (char\suitlfhand) holds every sleeve Bond can wear. The
+// N64 showed one, picked by the player's outfit (bondviewSelectCuff and its
+// switches SW_BOILER..SW_SNOW); both Xbox arm models lost those switches, so
+// every sleeve was drawn at once and the bulky ones poked through. The outfit
+// is still set from the stage setup (player +0x544, the N64 CUFF_* values:
+// 0 blue suit, 1 Brosnan tuxedo, 2 jungle, 3 boiler suit, 4 snow, 5 Connery,
+// 6 Dalton, 7 Moore, 8 folder). The arm's command list, loaded at res+8 ->
+// +0xEC -> {start, end}, draws each texture's pieces in a block opened by an
+// op 0x16 (3 render passes); a sleeve block of another outfit has its first
+// 8 bytes turned into op 0x19 (goto) to the next block, restored on change.
+struct CuffArm {
+  uint32_t stream = 0;              // command list start, to notice a reload
+  std::vector<uint32_t> blocks;     // every op 0x16 in order
+  std::vector<std::pair<int, std::array<uint8_t, 8>>> saved;  // patched block -> original bytes
+  int outfit = -2;
+};
+constexpr uint32_t kCurrentPlayer = 0x82F1FAACu;
+constexpr uint32_t kPlayerCuff = 0x544u;
+
+// Sleeve blocks (index into the op 0x16 list) and which of them each outfit wears.
+// Classic: blocks 2.. are the arm's 22 textures in order; 10 is the shirt cuff
+// shared by the three suits (checked against each sleeve's length in game). Remastered: blocks 6..10 are its five sleeves.
+std::vector<int> cuff_blocks(bool remastered) {
+  if (remastered) return {6, 7, 8, 9, 10};
+  return {8, 9, 10, 11, 12, 13, 14, 15};
+}
+std::vector<int> cuff_worn(bool remastered, int outfit) {
+  if (remastered) {
+    switch (outfit) {
+      case 0: return {10};      // blue suit, light blue shirt cuff
+      case 2: return {7};       // jungle
+      case 3: return {9};       // boiler suit, knitted cuff
+      case 4: return {8};       // snow parka
+      default: return {6};      // the tuxedos (no white jacket in this model)
+    }
+  }
+  switch (outfit) {
+    case 0: return {13, 10};    // blue suit + shirt cuff
+    case 2: return {14};        // jungle (rolled sleeve)
+    case 3: return {8, 9};      // boiler suit: knitted cuff + short sleeve
+    case 4: return {15};        // snow parka
+    case 5: return {12, 10};    // Connery's white jacket + shirt cuff
+    default: return {11, 10};   // black tuxedo + shirt cuff
+  }
+}
+
+// Classic watch winder knobs: the arm's last block (texture 21, two quads, one
+// each side of the watch). Rare's conversion of the N64 picture lost its
+// transparency (every DXT1 block is opaque, the background solid black) and
+// the classic shader writes alpha 1, so neither a cut-out nor alpha blending
+// can hide the black squares around the knobs on the pause watch. The knob's
+// own colour is the mask instead:
+//   - the picture is touched up once: the knob's darkest texels are lifted to
+//     at least kKnobFloor, the background stays exactly black (knob_texture);
+//   - the knob is drawn kKnobMaskPasses times blended ZERO / INVSRCCOLOR, each
+//     pass scaling what is behind it by (1 - knob colour): behind the knob it
+//     goes to black (at most (1 - floor)^passes, about 2%), around it nothing
+//     changes;
+//   - then once blended ONE / ONE: the knob lands on that black at full
+//     strength and its black squares add nothing.
+// Depth writes are off throughout. The block's bone/primitive ops are copied to
+// a guest buffer between render-state ops (op 0x0C {offset, value}, Xbox 360
+// D3DRS byte offsets) and the original bone op becomes a goto there. The states
+// end on the values the game's own command lists use (blend off, SRCALPHA /
+// INVSRCALPHA, depth writes on).
+constexpr int kKnobFloor = 24;       // of 255, per channel
+constexpr int kKnobMaskPasses = 40;  // (1 - 24/255)^40 = 2%
+
+// DXT1, 8-in-16 byte order (as the CAFF textures are stored): lifts every
+// non-black texel to kKnobFloor per channel and keeps black texels black,
+// using the 3-colour mode (index 3 = black) where a block holds both.
+void knob_texture(uint8_t* p, uint32_t bytes) {
+  using Rgb = std::array<int, 3>;
+  auto rgb = [](uint16_t c) {
+    return Rgb{((c >> 11) & 31) * 255 / 31, ((c >> 5) & 63) * 255 / 63, (c & 31) * 255 / 31};
+  };
+  auto pack = [](const Rgb& c) {
+    return static_cast<uint16_t>(((c[0] * 31 + 127) / 255) << 11 | ((c[1] * 63 + 127) / 255) << 5 |
+                                 ((c[2] * 31 + 127) / 255));
+  };
+  auto black = [](const Rgb& c) { return c[0] == 0 && c[1] == 0 && c[2] == 0; };
+  for (uint32_t i = 0; i + 8 <= bytes; i += 8) {
+    uint8_t* b = p + i;
+    const uint16_t c0 = static_cast<uint16_t>(b[1] | b[0] << 8), c1 = static_cast<uint16_t>(b[3] | b[2] << 8);
+    const uint32_t idx = static_cast<uint32_t>(b[5] | b[4] << 8 | b[7] << 16 | b[6] << 24);
+    if (c0 == 0 && c1 == 0) continue;  // all black: background
+    std::array<Rgb, 4> pal{rgb(c0), rgb(c1), Rgb{}, Rgb{}};
+    const bool four = c0 > c1;
+    for (int k = 0; k < 3; ++k) {
+      pal[2][k] = four ? (2 * pal[0][k] + pal[1][k]) / 3 : (pal[0][k] + pal[1][k]) / 2;
+      pal[3][k] = four ? (pal[0][k] + 2 * pal[1][k]) / 3 : 0;
+    }
+    std::array<Rgb, 16> px;
+    bool any_black = false;
+    for (int j = 0; j < 16; ++j) {
+      px[j] = pal[(idx >> (2 * j)) & 3];
+      any_black |= black(px[j]);
+    }
+    Rgb lo{255, 255, 255}, hi{0, 0, 0};
+    bool any_knob = false;
+    for (Rgb& c : px) {
+      if (black(c)) continue;
+      any_knob = true;
+      for (int k = 0; k < 3; ++k) {
+        c[k] = std::max(c[k], kKnobFloor);
+        lo[k] = std::min(lo[k], c[k]);
+        hi[k] = std::max(hi[k], c[k]);
+      }
+    }
+    if (!any_knob) continue;
+    uint16_t e0 = pack(hi), e1 = pack(lo);
+    std::array<Rgb, 4> out;
+    int colours;
+    if (any_black) {  // 3-colour mode: c0 <= c1, index 3 = black
+      if (e0 > e1) std::swap(e0, e1);
+      out = {rgb(e0), rgb(e1), Rgb{}, Rgb{}};
+      for (int k = 0; k < 3; ++k) out[2][k] = (out[0][k] + out[1][k]) / 2;
+      colours = 3;
+    } else {  // 4-colour mode: c0 > c1
+      if (e0 == e1) {
+        if (e0 < 0xFFFF) ++e0; else --e1;
+      }
+      if (e0 < e1) std::swap(e0, e1);
+      out = {rgb(e0), rgb(e1), Rgb{}, Rgb{}};
+      for (int k = 0; k < 3; ++k) {
+        out[2][k] = (2 * out[0][k] + out[1][k]) / 3;
+        out[3][k] = (out[0][k] + 2 * out[1][k]) / 3;
+      }
+      colours = 4;
+    }
+    uint32_t ni = 0;
+    for (int j = 0; j < 16; ++j) {
+      int q = 3;
+      if (!black(px[j])) {
+        int best = INT32_MAX;
+        for (int t = 0; t < colours; ++t) {
+          int d = 0;
+          for (int k = 0; k < 3; ++k) d += (px[j][k] - out[t][k]) * (px[j][k] - out[t][k]);
+          if (d < best) { best = d; q = t; }
+        }
+      }
+      ni |= static_cast<uint32_t>(q) << (2 * j);
+    }
+    b[0] = static_cast<uint8_t>(e0 >> 8); b[1] = static_cast<uint8_t>(e0);
+    b[2] = static_cast<uint8_t>(e1 >> 8); b[3] = static_cast<uint8_t>(e1);
+    b[4] = static_cast<uint8_t>(ni >> 8); b[5] = static_cast<uint8_t>(ni);
+    b[6] = static_cast<uint8_t>(ni >> 24); b[7] = static_cast<uint8_t>(ni >> 16);
+  }
+}
+
+void ge_watch_knob_blend(uint8_t* base, uint32_t rg, uint32_t block, uint32_t end) {
+  uint32_t bones = 0, prim = 0, stop = 0;
+  bool material = false;
+  for (uint32_t p = block; p + 4 <= end;) {
+    const uint32_t size = LD32(base, p) >> 16;
+    const uint8_t op = base[p + 2];
+    if (size < 4) return;
+    if (op == 0x2D && !material) {  // the first pass's texture: the knob's is 21
+      if (LD32(base, p + 12) != 21) return;
+      material = true;
+    }
+    if (op == 0x13) bones = p;
+    else if (op == 0x01 && bones && !prim) prim = p;
+    else if (op == 0x1D) { stop = p; break; }
+    else if (prim) return;  // more than one primitive: not the block we know
+    p += size;
+  }
+  if (!bones || !prim || !stop || prim != bones + 16 || stop != prim + 16) {
+    REXKRNL_WARN("GEKNOB classic watch knob block not as expected; left as it is");
+    return;
+  }
+  // The knob picture: texture 21 of the arm (table at rendergraph +0x7C, each
+  // entry a "texture" resource with its D3D texture object at +0x34; the
+  // fetch constant at object +28). 64x64 DXT1, tiled, 8-in-16, CAFF-loaded
+  // (0xE0000000 range, data 4 KB on).
+  if (LD32(base, rg + 0x1C) != 22) return;
+  const uint32_t tex_res = LD32(base, LD32(base, rg + 0x7C) + 21 * 4);
+  const uint32_t tex_obj = tex_res ? LD32(base, tex_res + 0x34) : 0;
+  if (!tex_obj) return;
+  const uint32_t f0 = LD32(base, tex_obj + 28), f1 = LD32(base, tex_obj + 32), f2 = LD32(base, tex_obj + 36);
+  const uint32_t phys = f1 & 0xFFFFF000u;
+  if ((f1 & 0x3F) != 18 || ((f1 >> 6) & 3) != 1 || !(f0 >> 31) || phys < 0xE0000000u || (f2 & 0x1FFF) != 63 ||
+      ((f2 >> 13) & 0x1FFF) != 63) {
+    REXKRNL_WARN("GEKNOB classic watch knob picture not as expected; left as it is");
+    return;
+  }
+  knob_texture(base + phys + 0x1000, 32 * 32 * 8);  // 16x16 blocks, tiled in a 32x32-block area
+  static uint32_t cave = 0;
+  constexpr uint32_t kCaveBytes = 4 * 12 + kKnobMaskPasses * 32 + 2 * 12 + 32 + 4 * 12 + 8;
+  if (!cave) cave = rex::system::kernel_state()->memory()->SystemHeapAlloc(kCaveBytes);
+  if (!cave) return;
+  uint32_t w = cave;
+  auto state = [&](uint32_t offset, uint32_t value) {
+    ST32(base, w, 0x000C0C00u); ST32(base, w + 4, offset); ST32(base, w + 8, value); w += 12;
+  };
+  auto draw = [&]() {
+    std::memcpy(base + w, base + bones, 32);  // the bone op and the primitive op
+    const uint32_t bone_list = LD32(base, w + 4);  // points into the bone op itself
+    if (bone_list >= bones && bone_list < bones + 16) ST32(base, w + 4, w + (bone_list - bones));
+    w += 32;
+  };
+  state(0x3C, 1);  // D3DRS_ALPHABLENDENABLE
+  state(0x30, 0);  // D3DRS_ZWRITEENABLE
+  state(0x48, 0);  // D3DRS_SRCBLEND = ZERO
+  state(0x4C, 5);  // D3DRS_DESTBLEND = INVSRCCOLOR
+  for (int i = 0; i < kKnobMaskPasses; ++i) draw();
+  state(0x48, 1);  // ONE
+  state(0x4C, 1);  // ONE
+  draw();
+  state(0x3C, 0);
+  state(0x48, 6);  // SRCALPHA
+  state(0x4C, 7);  // INVSRCALPHA
+  state(0x30, 1);
+  ST32(base, w, 0x00081900u); ST32(base, w + 4, stop);  // goto the list's end
+  // The bone op becomes a goto to the copy; its other 8 bytes another (never
+  // reached) goto, so the list still walks op by op.
+  for (uint32_t p = bones; p < prim; p += 8) { ST32(base, p, 0x00081900u); ST32(base, p + 4, cave); }
+  REXKRNL_INFO("GEKNOB classic watch knobs drawn without their black squares");
+}
+
+void ge_select_cuff(uint8_t* base, uint32_t res, bool remastered) {
+  static std::unordered_map<uint32_t, CuffArm> arms;
+  const uint32_t player = LD32(base, kCurrentPlayer);
+  if (!player) return;
+  const int outfit = static_cast<int>(LD32(base, player + kPlayerCuff));
+  if (outfit < 0 || outfit > 8) return;
+  const uint32_t rg = LD32(base, res + 8);
+  const uint32_t hdr = rg ? LD32(base, rg + 0xEC) : 0;
+  const uint32_t start = hdr ? LD32(base, hdr) : 0;
+  const uint32_t end = hdr ? LD32(base, hdr + 4) : 0;
+  if (!start || end <= start || end - start > 0x10000) return;
+  CuffArm& arm = arms[res];
+  if (arm.stream != start) {  // first draw, or the model was loaded again
+    arm = CuffArm{};
+    arm.stream = start;
+    for (uint32_t p = start; p + 4 <= end;) {
+      const uint32_t size = LD32(base, p) >> 16;
+      const uint8_t op = base[p + 2];
+      if (size < 4 || base[p + 3] != 0) { arm.blocks.clear(); break; }
+      if (op == 0x16) arm.blocks.push_back(p);
+      if (op == 0x1D) break;
+      p += size;
+    }
+    const size_t expected = remastered ? 17 : 24;
+    if (arm.blocks.size() != expected) {
+      REXKRNL_WARN("GECUFF {} arm: {} blocks, expected {}; sleeves left as they are",
+                   remastered ? "remastered" : "classic", arm.blocks.size(), expected);
+      arm.blocks.clear();
+    } else if (!remastered) {
+      ge_watch_knob_blend(base, rg, arm.blocks.back(), end);
+    }
+  }
+  if (arm.blocks.empty() || arm.outfit == outfit) return;
+  for (const auto& [b, bytes] : arm.saved) std::memcpy(base + arm.blocks[b], bytes.data(), 8);
+  arm.saved.clear();
+  const std::vector<int> worn = cuff_worn(remastered, outfit);
+  for (int b : cuff_blocks(remastered)) {
+    if (std::find(worn.begin(), worn.end(), b) != worn.end()) continue;
+    std::array<uint8_t, 8> bytes;
+    std::memcpy(bytes.data(), base + arm.blocks[b], 8);
+    arm.saved.emplace_back(b, bytes);
+    ST32(base, arm.blocks[b], 0x00081900u);  // op 0x19, size 8: goto
+    ST32(base, arm.blocks[b] + 4, arm.blocks[b + 1]);
+  }
+  arm.outfit = outfit;
+  REXKRNL_INFO("GECUFF {} arm wears outfit {}", remastered ? "remastered" : "classic", outfit);
+}
 }  // namespace
+
+// Old graphics: Rare's original\head\headdave (the Dr. Doak face, also in the
+// random guard faces) was exported with rigid shaders (c_modelviewprojection)
+// on a skinned head, so the face never reaches the neck: the guard is drawn
+// headless with his hat floating. The new\head\headdave is fine. A model's
+// files are named when it is set up (sub_8211DB38(model, name, kind): the
+// original file first, at 0x8211DB78, sprintf "game:\files\original\%s\%s\..."
+// with r6 = kind, r7 = name), so the original file of headdave is taken from
+// headgrant, the closest classic face; the remastered file stays Dave's.
+void ge_classic_head_swap(PPCRegister& r6, PPCRegister& r7) {
+  uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  if (r6.u32 < 0x80000000u || r7.u32 < 0x80000000u) return;
+  if (std::strcmp(reinterpret_cast<const char*>(base + r6.u32), "head") != 0) return;
+  if (std::strcmp(reinterpret_cast<const char*>(base + r7.u32), "headdave") != 0) return;
+  // The body/head table (0x82729020, 36-byte entries, name pointer at +4) names headgrant at entry 52.
+  const uint32_t name = LD32(base, 0x82729020u + 36u * 52u + 4u);
+  if (name < 0x80000000u || std::strcmp(reinterpret_cast<const char*>(base + name), "headgrant") != 0) return;
+  r7.u64 = name;
+  static bool logged = false;
+  if (!logged) {
+    logged = true;
+    REXKRNL_INFO("GEHEADS classic headdave is drawn with headgrant (its own file has rigid shaders)");
+  }
+}
+
+// A guard's missed shot is traced along its aim line to where it leaves the
+// floor (a stan edge = a wall), and the N64 code (chraction.c) puts the bullet
+// spark and impact 26 units back from that point along the shot. When Bond
+// stands near a wall, a miss that passes him lands on that wall and its spark
+// is pulled back to beside or into his head, so it looks like the shot burst
+// in mid air on him. At 0x8212DDD8 (the guard fire code; this block only runs
+// for a miss; r1 + 112 = spark position, r30 + 21268 = the prop the trace
+// stopped at, 0 = a wall) true skips the spark and the wall impact (to
+// 0x8212E128) when a wall miss lands within kNearBond units of Bond. Misses
+// that hit other guards or objects, and all hits, are left alone.
+bool ge_guard_miss_spark(PPCRegister& r1, PPCRegister& r30) {
+  constexpr float kNearBond = 60.0f;
+  uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  if (LD32(base, r30.u32 + 21268u) != 0) return false;
+  const uint32_t pl = LD32(base, 0x82F1FA98u);  // current player
+  const uint32_t bp = pl ? LD32(base, pl + 0x1ACu) : 0;  // Bond's prop, position at +0xC
+  if (!bp) return false;
+  auto f = [&](uint32_t a) { const uint32_t v = LD32(base, a); float r; std::memcpy(&r, &v, 4); return r; };
+  const float dx = f(r1.u32 + 112) - f(bp + 0xC);
+  const float dy = f(r1.u32 + 116) - f(bp + 0x10);
+  const float dz = f(r1.u32 + 120) - f(bp + 0x14);
+  // Bond's prop sits at eye height; his body reaches about 170 below it.
+  if (dx * dx + dz * dz > kNearBond * kNearBond || dy > kNearBond || dy < -200.0f) return false;
+  static bool logged = false;
+  if (!logged) {
+    logged = true;
+    REXKRNL_INFO("GESHOTS a guard's miss landed beside Bond: its spark is left out");
+  }
+  return true;
+}
 
 bool ge_model_draw_fixes(PPCRegister& r31) {
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   const char* path = reinterpret_cast<const char*>(base + r31.u32 + 16);
+  if (g_egypt_glass_down && std::strstr(path, "\\prop\\doorwin\\")) return true;  // see ge_egypt_glass_tick
+  if (std::strstr(path, "\\char\\suitlfhand\\")) {  // the watch arm: one sleeve, not a body
+    g_body_has_head = false;
+    ge_select_cuff(base, r31.u32, std::strstr(path, "\\new\\") != nullptr);
+    return false;
+  }
   static std::string last_body;
   if (std::strstr(path, "\\original\\head\\")) {
     const bool skip = g_body_has_head;

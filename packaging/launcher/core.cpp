@@ -3,6 +3,8 @@
 #include "launcher.h"
 
 #include <bcrypt.h>
+#include <netfw.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 
@@ -324,7 +326,7 @@ std::wstring MigrateUserData(const Paths& p, const fs::path& from) {
       have_saves = true;
   }
   int copied = 0;
-  const fs::path saves = from / L"userdata";
+  const fs::path saves = UserDataIn(from);  // that install's chosen saves folder, if it had one
   if (!have_saves && DirExists(saves)) {
     for (fs::recursive_directory_iterator it(saves, fs::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
@@ -345,7 +347,7 @@ std::wstring MigrateUserData(const Paths& p, const fs::path& from) {
   }
   bool settings = false;
   if (!FileExists(p.config)) {
-    for (const fs::path& old : {from / L"ge.toml", from / L"userdata" / L"ge.toml"}) {
+    for (const fs::path& old : {from / L"ge.toml", saves / L"ge.toml"}) {
       if (FileExists(old) && CopyOne(old, p.config, nullptr, nullptr)) {
         settings = true;
         break;
@@ -368,6 +370,100 @@ std::wstring Stats(int files, int total_files, uint64_t done, uint64_t total) {
 }  // namespace
 
 // ================================================================ paths ==
+namespace {
+// The folder named in <resources>\userdata-location.txt; empty when there is none.
+fs::path ReadUserDataPointer(const fs::path& resources) {
+  HANDLE file = CreateFileW((resources / L"userdata-location.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, 0, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return {};
+  char buffer[4096] = {};
+  DWORD got = 0;
+  ReadFile(file, buffer, sizeof(buffer) - 1, &got, nullptr);
+  CloseHandle(file);
+  std::string line(buffer, got);
+  if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF) line.erase(0, 3);  // BOM
+  const size_t end = line.find_first_of("\r\n");
+  if (end != std::string::npos) line.resize(end);
+  while (!line.empty() && line.back() == ' ') line.pop_back();
+  return line.empty() ? fs::path() : fs::path(Widen(line));
+}
+
+bool IsInside(const fs::path& path, const fs::path& folder) {
+  std::error_code ec;
+  const std::wstring a = fs::weakly_canonical(path, ec).wstring() + L"\\";
+  const std::wstring b = fs::weakly_canonical(folder, ec).wstring() + L"\\";
+  return a.size() >= b.size() && _wcsnicmp(a.c_str(), b.c_str(), b.size()) == 0;
+}
+}  // namespace
+
+fs::path UserDataIn(const fs::path& resources) {
+  const fs::path custom = ReadUserDataPointer(resources);
+  return custom.empty() ? resources / L"userdata" : custom;
+}
+
+bool SetUserDataLocation(Paths& p, const fs::path& folder, std::wstring* message) {
+  const fs::path target = folder.empty() ? p.resources / L"userdata" : fs::path(folder).make_preferred();
+  if (!folder.empty()) {
+    if (!target.is_absolute()) return *message = L"Choose a full folder path for your saves.", false;
+    if (IsInside(target, p.runtime) || IsInside(target, p.assets) || IsInside(p.resources, target) ||
+        IsInside(target, p.staging) || IsInside(target, p.previous) || IsInside(target, p.resources / L".update"))
+      return *message = L"That folder holds the game itself. Choose a folder of its own for your saves.", false;
+  }
+  std::error_code ec;
+  fs::create_directories(target, ec);
+  const fs::path probe = target / L".ge-write-test";
+  HANDLE file = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+  if (file == INVALID_HANDLE_VALUE)
+    return *message = L"GoldenEye 007 can't write to " + target.wstring() + L". Choose a folder you can save files in.",
+           false;
+  CloseHandle(file);
+  DeleteFileW(probe.c_str());
+
+  // Copy what is there now (not the caches, which rebuild themselves).
+  int copied = 0;
+  if (!SameFile(target, p.userdata) && DirExists(p.userdata)) {
+    for (fs::recursive_directory_iterator it(p.userdata, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      const fs::path relative = it->path().lexically_relative(p.userdata);
+      if (!relative.empty() && (_wcsicmp(relative.begin()->c_str(), L"cache") == 0 ||
+                                _wcsicmp(relative.begin()->c_str(), L"native_shaders") == 0)) {
+        if (it->is_directory()) it.disable_recursion_pending();
+        continue;
+      }
+      const fs::path to = target / relative;
+      std::error_code item_ec;
+      if (it->is_directory(item_ec)) {
+        fs::create_directories(to, item_ec);
+      } else if (it->is_regular_file(item_ec) && !FileExists(to)) {
+        fs::create_directories(to.parent_path(), item_ec);
+        if (CopyOne(it->path(), to, nullptr, nullptr)) ++copied;
+      }
+    }
+  }
+  if (folder.empty()) {
+    DeleteFileW(p.userdata_pointer.c_str());
+  } else {
+    const std::string line = Narrow(target.wstring()) + "\r\n";
+    HANDLE out = CreateFileW(p.userdata_pointer.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                             nullptr);
+    DWORD written = 0;
+    const bool ok = out != INVALID_HANDLE_VALUE && WriteFile(out, line.data(), DWORD(line.size()), &written, nullptr) &&
+                    written == line.size();
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+    if (!ok) return *message = L"Could not record the saves folder in resources (is the folder read-only?).", false;
+  }
+  const fs::path from = p.userdata;
+  p.userdata = target;
+  p.custom_userdata = !folder.empty();
+  p.config = p.userdata / L"ge.toml";
+  Log(L"Saves and settings folder: " + target.wstring() + L" (" + std::to_wstring(copied) + L" files copied from " +
+      from.wstring() + L")");
+  *message = copied ? L"Your saves and settings were copied to " + target.wstring() + L". The old copy in " +
+                          from.wstring() + L" was left as it was."
+                    : L"Saves and settings will be kept in " + target.wstring() + L".";
+  return true;
+}
+
 Paths MakePaths() {
   std::vector<wchar_t> buffer(32768);
   const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
@@ -378,7 +474,9 @@ Paths MakePaths() {
   p.runtime = p.resources / L"runtime";
   p.game_exe = p.runtime / L"GoldenEye 007.exe";
   p.assets = p.resources / L"assets";
-  p.userdata = p.resources / L"userdata";
+  p.userdata_pointer = p.resources / L"userdata-location.txt";
+  p.userdata = UserDataIn(p.resources);
+  p.custom_userdata = !ReadUserDataPointer(p.resources).empty();
   p.config = p.userdata / L"ge.toml";
   p.logs = p.runtime / L"logs";
   p.staging = p.resources / L".import";
@@ -955,6 +1053,7 @@ Extras CurrentExtras(const Paths& p, const fs::path& shortcut_folder) {
   e.fullscreen = FileExists(p.config) ? (!ReadConfig(p, "fullscreen", &value) || value == "true") : false;
   e.complete = ReadConfig(p, "ge_unlock_all", &value) && value == "true";
   e.shortcut = OurShortcut(p, ShortcutPath(shortcut_folder));
+  e.lan = FirewallAllowsLan(p);
   return e;
 }
 
@@ -993,7 +1092,207 @@ std::wstring ApplyExtras(const Paths& p, const Extras& want, const Extras& was, 
       Log(L"Desktop shortcut removed.");
     }
   }
+  if (want.lan != was.lan) {
+    const std::wstring fw = RequestFirewall(p, want.lan);
+    if (!fw.empty()) note += (note.empty() ? L"" : L"\n\n") + fw;
+  }
   return note;
+}
+
+// ============================================================ firewall ==
+// "Allow LAN play": an inbound Windows Firewall rule for resources\runtime\GoldenEye 007.exe,
+// UDP ports 1000-1001 (System Link: game data and the match search), on Private and Public
+// networks. Changing firewall rules needs administrator rights, so the launcher runs
+// itself elevated with --firewall on|off (one Windows permission prompt) and waits.
+// Reading the rules needs no rights.
+namespace {
+
+const wchar_t* const kFwRulePrefix = L"GoldenEye 007 LAN play - ";
+const wchar_t* const kFwGroup = L"GoldenEye 007 XBLA PC Recomp";
+constexpr long kFwProfiles = NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC;
+
+// One rule per folder, named after its exe, so another copy's rule is never touched.
+std::wstring FwRuleName(const Paths& p) { return kFwRulePrefix + p.game_exe.wstring(); }
+
+struct FwRule {
+  std::wstring name, app;
+  bool inbound = false, allow = false, enabled = false;
+  long profiles = 0, protocol = 0;
+  std::wstring ports;
+};
+
+template <class T>
+void ReleaseCom(T*& ptr) {
+  if (ptr) ptr->Release();
+  ptr = nullptr;
+}
+
+std::wstring TakeBstr(BSTR b) {
+  std::wstring s = b ? std::wstring(b, SysStringLen(b)) : std::wstring();
+  if (b) SysFreeString(b);
+  return s;
+}
+
+INetFwPolicy2* FwPolicy() {
+  INetFwPolicy2* policy = nullptr;
+  if (FAILED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2),
+                              reinterpret_cast<void**>(&policy))))
+    return nullptr;
+  return policy;
+}
+
+// Calls f(rule, info) for every rule; f may change the rule (it stays valid during the call).
+template <class F>
+bool ForEachFwRule(INetFwPolicy2* policy, F f) {
+  INetFwRules* rules = nullptr;
+  IUnknown* enum_unknown = nullptr;
+  IEnumVARIANT* it = nullptr;
+  bool ok = SUCCEEDED(policy->get_Rules(&rules)) && rules && SUCCEEDED(rules->get__NewEnum(&enum_unknown)) &&
+            enum_unknown && SUCCEEDED(enum_unknown->QueryInterface(IID_PPV_ARGS(&it)));
+  if (ok) {
+    VARIANT item;
+    VariantInit(&item);
+    ULONG fetched = 0;
+    while (it->Next(1, &item, &fetched) == S_OK && fetched == 1) {
+      INetFwRule* rule = nullptr;
+      if (item.vt == VT_DISPATCH && item.pdispVal &&
+          SUCCEEDED(item.pdispVal->QueryInterface(__uuidof(INetFwRule), reinterpret_cast<void**>(&rule)))) {
+        FwRule r;
+        BSTR b = nullptr;
+        if (SUCCEEDED(rule->get_Name(&b))) r.name = TakeBstr(b);
+        b = nullptr;
+        if (SUCCEEDED(rule->get_ApplicationName(&b))) r.app = TakeBstr(b);
+        b = nullptr;
+        if (SUCCEEDED(rule->get_LocalPorts(&b))) r.ports = TakeBstr(b);
+        NET_FW_RULE_DIRECTION direction = NET_FW_RULE_DIR_OUT;
+        NET_FW_ACTION action = NET_FW_ACTION_BLOCK;
+        VARIANT_BOOL on = VARIANT_FALSE;
+        rule->get_Direction(&direction);
+        rule->get_Action(&action);
+        rule->get_Enabled(&on);
+        rule->get_Profiles(&r.profiles);
+        rule->get_Protocol(&r.protocol);
+        r.inbound = direction == NET_FW_RULE_DIR_IN;
+        r.allow = action == NET_FW_ACTION_ALLOW;
+        r.enabled = on != VARIANT_FALSE;
+        f(rule, r);
+        rule->Release();
+      }
+      VariantClear(&item);
+    }
+  }
+  ReleaseCom(it);
+  ReleaseCom(enum_unknown);
+  ReleaseCom(rules);
+  return ok;
+}
+
+bool ForGameExe(const Paths& p, const FwRule& r) { return !r.app.empty() && SameFile(r.app, p.game_exe); }
+
+// A Windows-made block rule (the player said no, or closed, the first-time prompt) beats any allow rule.
+bool BlocksLan(const Paths& p, const FwRule& r) {
+  return r.inbound && !r.allow && r.enabled && (r.profiles & kFwProfiles) && ForGameExe(p, r) &&
+         (r.protocol == NET_FW_IP_PROTOCOL_UDP || r.protocol == NET_FW_IP_PROTOCOL_ANY);
+}
+
+}  // namespace
+
+bool FirewallAllowsLan(const Paths& p) {
+  INetFwPolicy2* policy = FwPolicy();
+  if (!policy) return false;
+  const std::wstring name = FwRuleName(p);
+  bool ours = false, blocked = false;
+  ForEachFwRule(policy, [&](INetFwRule*, const FwRule& r) {
+    if (BlocksLan(p, r)) blocked = true;
+    if (_wcsicmp(r.name.c_str(), name.c_str()) == 0 && r.inbound && r.allow && r.enabled &&
+        (r.profiles & kFwProfiles) == kFwProfiles && ForGameExe(p, r))
+      ours = true;
+  });
+  ReleaseCom(policy);
+  return ours && !blocked;
+}
+
+// The elevated half (--firewall on|off). 0 done, 1 failed.
+int RunFirewallHelper(const Paths& p, bool allow) {
+  Log(std::wstring(L"Firewall helper: ") + (allow ? L"allow" : L"remove") + L" LAN play for " + p.game_exe.wstring());
+  INetFwPolicy2* policy = FwPolicy();
+  if (!policy) {
+    Log(L"Firewall helper: Windows Firewall settings could not be opened.");
+    return 1;
+  }
+  const std::wstring name = FwRuleName(p);
+  std::vector<std::wstring> remove;  // ours for this folder, and ours for folders that are gone
+  int disabled = 0;
+  ForEachFwRule(policy, [&](INetFwRule* rule, const FwRule& r) {
+    if (r.name.rfind(kFwRulePrefix, 0) == 0 &&
+        (_wcsicmp(r.name.c_str(), name.c_str()) == 0 || (!r.app.empty() && !FileExists(r.app))))
+      remove.push_back(r.name);
+    if (allow && BlocksLan(p, r) && SUCCEEDED(rule->put_Enabled(VARIANT_FALSE))) {
+      ++disabled;
+      Log(L"Firewall helper: switched off the block rule '" + r.name + L"'");
+    }
+  });
+  INetFwRules* rules = nullptr;
+  bool ok = SUCCEEDED(policy->get_Rules(&rules)) && rules;
+  for (const std::wstring& n : remove) {
+    BSTR b = SysAllocString(n.c_str());
+    if (rules && SUCCEEDED(rules->Remove(b))) Log(L"Firewall helper: removed '" + n + L"'");
+    SysFreeString(b);
+  }
+  if (ok && allow) {
+    INetFwRule* rule = nullptr;
+    ok = SUCCEEDED(CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwRule),
+                                    reinterpret_cast<void**>(&rule))) && rule;
+    if (ok) {
+      BSTR bname = SysAllocString(name.c_str());
+      BSTR desc = SysAllocString(L"Lets other PCs on your network join GoldenEye 007 System Link matches.");
+      BSTR app = SysAllocString(p.game_exe.c_str());
+      BSTR ports = SysAllocString(L"1000-1001");
+      BSTR group = SysAllocString(kFwGroup);
+      ok = SUCCEEDED(rule->put_Name(bname)) && SUCCEEDED(rule->put_Description(desc)) &&
+           SUCCEEDED(rule->put_ApplicationName(app)) && SUCCEEDED(rule->put_Protocol(NET_FW_IP_PROTOCOL_UDP)) &&
+           SUCCEEDED(rule->put_LocalPorts(ports)) && SUCCEEDED(rule->put_Direction(NET_FW_RULE_DIR_IN)) &&
+           SUCCEEDED(rule->put_Action(NET_FW_ACTION_ALLOW)) && SUCCEEDED(rule->put_Profiles(kFwProfiles)) &&
+           SUCCEEDED(rule->put_Grouping(group)) && SUCCEEDED(rule->put_Enabled(VARIANT_TRUE)) &&
+           SUCCEEDED(rules->Add(rule));
+      for (BSTR b : {bname, desc, app, ports, group}) SysFreeString(b);
+    }
+    ReleaseCom(rule);
+    Log(ok ? L"Firewall helper: added '" + name + L"' (inbound UDP 1000-1001, Private and Public)"
+           : std::wstring(L"Firewall helper: FAILED to add the rule"));
+  }
+  ReleaseCom(rules);
+  ReleaseCom(policy);
+  (void)disabled;
+  return ok ? 0 : 1;
+}
+
+std::wstring RequestFirewall(const Paths& p, bool allow) {
+  SHELLEXECUTEINFOW info{};
+  info.cbSize = sizeof(info);
+  info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+  info.lpVerb = L"runas";
+  info.lpFile = p.launcher.c_str();
+  info.lpParameters = allow ? L"--firewall on" : L"--firewall off";
+  info.nShow = SW_HIDE;
+  DWORD code = 1;
+  if (!ShellExecuteExW(&info)) {
+    const DWORD error = GetLastError();
+    Log(L"Firewall: the elevated helper did not start (error " + std::to_wstring(error) + L")");
+    if (error == ERROR_CANCELLED)
+      return allow ? L"Windows Firewall was not changed, so other PCs may not be able to join your LAN matches. "
+                     L"Open setup again (hold Shift while starting the game) to try again."
+                   : L"Windows Firewall was not changed: the LAN play rule is still there.";
+  } else if (info.hProcess) {
+    WaitForSingleObject(info.hProcess, INFINITE);
+    GetExitCodeProcess(info.hProcess, &code);
+    CloseHandle(info.hProcess);
+  }
+  const bool now = FirewallAllowsLan(p);
+  Log(std::wstring(L"Firewall: LAN play is now ") + (now ? L"allowed" : L"not allowed") + L" (helper exit " +
+      std::to_wstring(code) + L")");
+  if (now != allow) return L"Windows Firewall could not be changed. See the setup log in resources\\runtime\\logs.";
+  return L"";
 }
 
 void RepairShortcut(const Paths& p, const fs::path& shortcut_folder) {

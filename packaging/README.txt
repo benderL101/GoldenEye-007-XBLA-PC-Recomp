@@ -40,14 +40,17 @@ FIRST-TIME SETUP
    tells you if it is the wrong file or an unsupported version; the import
    starts as soon as it is accepted. You can cancel it at any time.
 4. Tick any extras you want (all optional, all off unless ticked):
-     Start in fullscreen, Create desktop shortcut, 100% game completion.
+     Start in fullscreen, Create desktop shortcut, 100% game completion,
+     Keep saves and settings in another folder ("Choose folder" picks it;
+     see PORTABLE DATA).
 5. Click "Play" once it says READY FOR DUTY.
 
 From then on, opening "GoldenEye 007.exe" starts the game straight away.
 Setup only reads your package; it never changes, moves or deletes it, and
 it is not needed again. Nothing is installed outside this folder and no
-administrator rights are needed. It does not download anything and does
-not contact Xbox LIVE.
+administrator rights are needed. Setup does not download anything and
+nothing contacts Xbox LIVE. The only time the game goes online on its own
+behalf is when you choose Check for Updates (see UPDATING below).
 
 CONTROLS
 --------
@@ -78,19 +81,32 @@ SETTINGS
 --------
 
 Help & Options on the main menu holds the PC settings:
+  Gamepad Look       Modern Stick Look (off by default): the look stick
+                     turns the camera directly and evenly, as the mouse
+                     does, with no speed-up, no spring back when aiming or
+                     letting go, and a small deadzone of your choosing.
+                     Also response (linear, smooth, fine centre), look
+                     speed, up/down speed, precise aim speed, deadzone and
+                     outer deadzone. Works for every pad in split-screen;
+                     up/down inversion stays each player's Look Up/Down
+                     option. Control styles that look up/down with the
+                     move stick keep the original controls.
   Keyboard & Mouse   mouse look, sensitivity, precise aim sensitivity,
-                     invert look, gyro aiming (off, while aiming, always;
-                     sensitivity, turn axis, invert), key bindings
+                     invert look, key bindings
   Video Settings     windowed or fullscreen, window size (up to 3840x2160),
                      screen ratio (4:3, 16:9 or 21:9; the window sizes
                      offered follow it), V-Sync, render scale (1x =
-                     1280x720 by default; 2x and 3x look sharper, need a
-                     stronger graphics card and restart the game),
-                     upscaling (FSR or off), texture filtering,
-                     anti-aliasing, post-processing (colour filter), field
-                     of view, FPS counter
-  Online Settings    player name and the online server options
-  Other Settings     the game's own options, plus Run Setup Again
+                     1280x720 by default; 1.5x (new renderer), 2x and 3x
+                     look sharper, need a stronger graphics card and
+                     restart the game), upscaling (FSR or off), texture
+                     filtering, anti-aliasing (4x by default with the new
+                     renderer), post-processing
+                     (colour filter), FPS counter
+  Online Settings    LAN Address (which network LAN play uses), this PC's
+                     address and the player name (see MULTIPLAYER)
+  Other Settings     the game's own options, Camera Bob (turn off the head
+                     bob while walking) and Run Setup Again
+  Check for Updates  asks GitHub for a newer version (see UPDATING)
 
 HANDHELDS (LEGION GO, STEAM DECK, ROG ALLY)
 -------------------------------------------
@@ -113,7 +129,7 @@ carry no gyroscope; a tool that presents them as a PlayStation pad (Handheld
 Companion on Windows, Handheld Daemon on Bazzite) gives the game a gyroscope
 it can read. Steam Input's or Legion Space's "gyro as mouse" works too,
 through mouse look; use one or the other. Settings are in Help & Options >
-Keyboard & Mouse.
+Gamepad Look (off, while aiming, always; sensitivity, turn axis, invert).
 
 SPLIT-SCREEN
 ------------
@@ -127,21 +143,49 @@ a controller of their own (Bluetooth or USB).
 MULTIPLAYER OVER LAN OR A VIRTUAL LAN
 -------------------------------------
 
-Main menu > Multiplayer > LAN or Virtual LAN:
-  Create Match   host a game; the others join it.
-  Join Match     lists the games on your network. The list keeps refreshing,
-                 so a game hosted after you opened it still shows up.
+There is no IP address to type in and no port to forward. The game finds
+matches on its own network by itself, the same way System Link did on the
+Xbox. It works on a home network and over a virtual LAN (Radmin VPN,
+ZeroTier, Hamachi and the like). Tailscale does not pass on the broadcasts
+the game uses to find matches, so it does not work.
+
+Before you start (every player):
+  1. Use the same version of this port (shown on the main menu).
+  2. For a virtual LAN: join the same virtual network, and check that you
+     can ping each other's virtual address (Radmin VPN shows it, e.g.
+     26.x.x.x).
+  3. Windows Firewall: tick "Allow LAN play through Windows Firewall" in
+     setup (hold Shift while starting the game to open it) and press Play;
+     Windows asks for permission once. Or, the first time you host or join,
+     Windows asks whether GoldenEye 007 may use the network: tick both
+     Private and Public (virtual LANs such as Radmin VPN usually count as
+     public). If you missed it: Windows Security > Firewall & network protection >
+     Allow an app through firewall > Change settings, then tick Private
+     and Public for every "GoldenEye 007" entry.
+
+Hosting: Main menu > Multiplayer > LAN or Virtual LAN > Create Match.
+Joining: Main menu > Multiplayer > LAN or Virtual LAN > Join Match. The
+         list keeps refreshing, so a game hosted after you opened it still
+         shows up.
 In the lobby the host points the crosshair at the START tab and presses A
 (E on the keyboard) once everyone has joined. Players at one PC can join a
 LAN match together: Screen Layout in the lobby splits the screen between
 the players at that PC only.
 
-This works on a home network and over a virtual LAN (Radmin VPN, ZeroTier,
-Tailscale, Hamachi and the like) when every player joins the same virtual
-network. Windows asks the first time you host or join whether GoldenEye 007
-may use the network; allow it on private and public networks (virtual LANs
-often count as public). If the game picks the wrong network adapter, set
-net_address in resources\userdata\ge.toml to your virtual LAN address.
+Still no matches?
+  - Check Help & Options > Online Settings > This PC's Address. On
+    Automatic the game picks a Radmin VPN or Hamachi network itself. For
+    other virtual LANs, or if it shows the wrong network, set LAN Address
+    to your virtual LAN (the game restarts when you leave the page).
+    Playing on a home network while Radmin VPN or Hamachi is connected?
+    Disconnect it, or set LAN Address to the home network on that PC.
+  - The game talks over UDP ports 1000 and 1001. Other firewall or
+    antivirus programs must allow those too.
+  - Each start writes a log in resources\runtime\logs. The [lan-check]
+    lines show this PC's networks and its Windows Firewall rules for the
+    game; the [lan] lines show the address the game used and whether
+    anything arrived from the other PC. Attach the newest log from each PC
+    when you report a problem.
 
 PORTABLE DATA
 -------------
@@ -161,19 +205,43 @@ Everything stays inside the extracted "GoldenEye 007" folder:
 Paths are relative, so the folder can be moved or copied anywhere (a USB
 drive works too). To back up your progress, copy resources\userdata.
 
+To keep your saves and settings somewhere else (another drive, or a synced
+folder), open setup (see below), tick "Keep saves and settings in another
+folder" and choose a folder. When you press Play, what is in
+resources\userdata is copied there (nothing already there is overwritten,
+and the old copy is left as it was), and resources\userdata-location.txt
+records the folder. Untick it to go back to resources\userdata. Updates
+never change this. If the chosen folder is missing (a drive not connected),
+the game does not start with empty saves: connect the drive, or open setup
+and choose another folder.
+
 SETUP AGAIN, UPDATING AND OLDER RELEASES
 ----------------------------------------
 
-To change your extras or import your package again, open the setup window:
+To change your extras or saves folder, or import your package again, open the setup window:
 hold Shift while opening GoldenEye 007.exe (or its shortcut), or choose
 Help & Options > Other Settings > Run Setup Again in the game. Starting
 GoldenEye 007.exe with --setup works too. Importing again replaces resources\assets only;
 saves and settings in resources\userdata are kept. If a needed file goes
 missing, opening GoldenEye 007.exe shows the setup window again by itself.
 
-To update, extract a new release over this folder (your resources\assets
-and resources\userdata are kept), or into a new folder: setup finds the old
-copy next to it and imports from it.
+UPDATING: Help & Options > Check for Updates asks this
+project's GitHub page (github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp)
+whether a newer release exists. Nothing is checked unless you choose it, and
+nothing is sent but that one request (no personal data). If there is a
+newer version, "Update Now" (from the main menu, not during a mission or a
+network game) closes the game and opens the update window, which downloads
+the release, checks it against the checksum GitHub publishes for it, and
+replaces only the program files: GoldenEye 007.exe, README.txt, licenses\
+and resources\runtime (not its logs). Your imported game data
+(resources\assets), saves, settings and caches (resources\userdata) are
+never touched, and no game data is ever downloaded. If anything goes wrong,
+the old files are put back. Then click Play. Details are in
+resources\runtime\logs\setup.log.
+
+To update by hand, extract a new release over this folder (your
+resources\assets and resources\userdata are kept), or into a new folder:
+setup finds the old copy next to it and imports from it.
 
 Coming from an older release (Setup GoldenEye 007.exe and a Game folder):
 extract this release into the old release folder or next to it. Setup finds

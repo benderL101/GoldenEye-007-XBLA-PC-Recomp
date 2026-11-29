@@ -31,6 +31,8 @@
 #include <rex/logging/api.h>
 #include <rex/logging/macros.h>
 
+#include "ge_paths.h"
+
 #include "pch.h"  // XenosRecomp's common header (its sources build with it precompiled)
 #include "shader_recompiler.h"
 
@@ -46,7 +48,8 @@ namespace {
 
 // Bumped whenever a translated shader changes: XenosRecomp fixes or patch_hlsl.
 // 2: bool-conditioned exec blocks (cexec bN) honour their condition.
-constexpr int kTranslationVersion = 2;
+// 3: pixel shader inputs interpolated at the centroid under MSAA (centroid_inputs).
+constexpr int kTranslationVersion = 3;
 
 // XenosRecomp's shared definitions, prepended to every translated shader.
 constexpr char kShaderCommon[] =
@@ -93,10 +96,27 @@ void replace_once(std::string& s, const std::string& from, const std::string& to
   if (at != std::string::npos) s.replace(at, from.size(), to);
 }
 
+// Pixel shader inputs interpolated at the centroid, as GoldenEye sets the
+// Xenos up (the classic renderer reads SQ_CONTEXT_MISC / SQ_INTERPOLATOR_CNTL
+// and gets centroids). At the pixel centre, a pixel only partly covered by a
+// thin triangle extrapolated its texture coordinates past the triangle's edge:
+// with MSAA the PP7 slide's highlight band came out as a bright dotted line,
+// and thin edges sparkled elsewhere (issue #17). Without MSAA, centroid =
+// centre.
+void centroid_inputs(std::string& text) {
+  if (text.find("in float4 iPos : SV_Position") == std::string::npos) return;  // vertex shader
+  for (const std::string from : {"\tin float4 iTexCoord", "\tin float4 iColor"}) {
+    const std::string to = "\tin centroid float4 " + from.substr(from.rfind(' ') + 1);
+    for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size()))
+      text.replace(at, from.size(), to);
+  }
+}
+
 // The HLSL the renderer needs, as native/translate_shaders.ps1 makes it: the
 // spec constants and position scale/offset come from the shared constants
 // (c17.y, c18), alpha test is always compiled in (threshold 0 = off).
 std::string patch_hlsl(std::string text, bool spirv) {
+  centroid_inputs(text);
   if (spirv) {
     // XenosRecomp's Vulkan side: constants through buffer addresses in push
     // constants. The same shared fields (c17.y, c18) as below, and the spec
@@ -297,8 +317,10 @@ const std::wstring& CacheDir() {
     const size_t slash = exe.find_last_of(L"\\/");
     std::wstring leaf = slash == std::wstring::npos ? exe : exe.substr(slash + 1);
     for (wchar_t& ch : leaf) ch = wchar_t(towlower(ch));
-    std::wstring d = leaf == L"runtime" ? exe.substr(0, slash) + L"\\userdata\\native_shaders" : exe + L"\\native_shaders";
-    if (leaf == L"runtime") CreateDirectoryW((exe.substr(0, slash) + L"\\userdata").c_str(), nullptr);
+    // Release: in the saves folder (resources\userdata, or the folder chosen in setup).
+    const std::wstring user_data = ge::UserDataRoot().wstring();
+    std::wstring d = leaf == L"runtime" ? user_data + L"\\native_shaders" : exe + L"\\native_shaders";
+    if (leaf == L"runtime") CreateDirectoryW(user_data.c_str(), nullptr);
     CreateDirectoryW(d.c_str(), nullptr);
     // One folder per translation version: shaders from an older translator or
     // patch_hlsl are never picked up.

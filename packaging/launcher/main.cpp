@@ -6,11 +6,22 @@
 //   GoldenEye 007.exe --setup         open the setup window (as does holding
 //                                     Shift while opening it, or the game's
 //                                     Video Settings > Run Setup Again)
+//   GoldenEye 007.exe --update        the update window (the game's Online
+//                                     Settings > Check for Updates > Update Now):
+//                                     installs the latest release's program files
+//
+// GE_UPDATE_API (environment, for testing) points --update and the game's
+// check at another releases URL (https, or http on 127.0.0.1).
 //
 // For automated tests (no window):
-//   --setup --unattended [--package <file or folder>] [--extras fullscreen,shortcut,complete]
-//           [--shortcut-folder <dir>]
+//   --setup --unattended [--package <file or folder>] [--extras fullscreen,shortcut,complete,lan]
+//           [--shortcut-folder <dir>] [--saves-folder <dir>]
+//   (--saves-folder: saves and settings in that folder instead of resources\userdata)
 //   Exit code 0 imported, 1 failed, 2 several packages found (pass --package), 3 none found.
+//   (lan: the Windows Firewall rule for LAN play; Windows asks for permission)
+//
+//   GoldenEye 007.exe --firewall on|off   (run elevated by setup's "Allow LAN play"):
+//                                     adds or removes this folder's firewall rule, no window
 //
 // Any other arguments are passed on to the game.
 //
@@ -33,7 +44,7 @@ namespace {
 
 using namespace ge;
 
-int RunUnattended(const Paths& p, const SetupOptions& options, const std::wstring& extras) {
+int RunUnattended(Paths& p, const SetupOptions& options, const std::wstring& extras, const fs::path& saves_folder) {
   Log(L"Unattended setup");
   std::vector<Source> found;
   std::wstring why;
@@ -51,10 +62,18 @@ int RunUnattended(const Paths& p, const SetupOptions& options, const std::wstrin
   const fs::path saves_from = found[0].kind == SourceKind::PreviousInstall ? found[0].path : FindPreviousInstall(p);
   ImportResult result = Import(p, found[0], saves_from, cancel, nullptr);
   if (!result.ok) return 1;
+  // The saves folder first, so the extras (fullscreen, 100%) are written there.
+  if (!saves_folder.empty()) {
+    std::wstring message;
+    const bool ok = SetUserDataLocation(p, saves_folder, &message);
+    Log(L"Unattended: " + message);
+    if (!ok) return 1;
+  }
   Extras want;
   want.fullscreen = extras.find(L"fullscreen") != std::wstring::npos;
   want.shortcut = extras.find(L"shortcut") != std::wstring::npos;
   want.complete = extras.find(L"complete") != std::wstring::npos;
+  want.lan = extras.find(L"lan") != std::wstring::npos;
   // As on a first setup: unticked extras change nothing; never replace a shortcut that is not ours.
   const std::wstring note = ApplyExtras(p, want, Extras{}, options.shortcut_folder, nullptr);
   if (!note.empty()) Log(L"Unattended: " + note);
@@ -66,19 +85,27 @@ int RunUnattended(const Paths& p, const SetupOptions& options, const std::wstrin
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-  bool setup = false, unattended = false;
+  bool setup = false, unattended = false, update = false;
+  int firewall = -1;  // --firewall on (1) / off (0)
   std::wstring extras;
+  fs::path saves_folder;
   SetupOptions options;
   for (int i = 1; i < argc; ++i) {
     const std::wstring arg = argv[i];
     if (arg == L"--setup") {
       setup = true;
+    } else if (arg == L"--update") {
+      update = true;
+    } else if (arg == L"--firewall" && i + 1 < argc) {
+      firewall = std::wstring(argv[++i]) == L"on" ? 1 : 0;
     } else if (arg == L"--unattended") {
       unattended = true;
     } else if (arg == L"--package" && i + 1 < argc) {
       options.package = argv[++i];
     } else if (arg == L"--extras" && i + 1 < argc) {
       extras = argv[++i];
+    } else if (arg == L"--saves-folder" && i + 1 < argc) {
+      saves_folder = argv[++i];
     } else if (arg == L"--shortcut-folder" && i + 1 < argc) {
       options.shortcut_folder = argv[++i];
     } else {
@@ -91,8 +118,42 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   // itself won't start.
   if (GetAsyncKeyState(VK_SHIFT) & 0x8000) setup = true;
 
-  const Paths p = MakePaths();
+  Paths p = MakePaths();
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
+  // The elevated helper for setup's "Allow LAN play": change the rule and go.
+  if (firewall >= 0) {
+    LogTo(p.logs);
+    const int code = RunFirewallHelper(p, firewall == 1);
+    CoUninitialize();
+    return code;
+  }
+
+  // What an update cut off half-way (or the old launcher exe it could not
+  // delete while running) left behind is put back or cleared first: a cheap
+  // look at the program folders only.
+  RecoverInterruptedUpdate(p);
+  // --update: the latest release replaces the program files. One window at a time.
+  if (update) {
+    HANDLE update_mutex = CreateMutexW(nullptr, TRUE, L"Local\\GoldenEye007Update");
+    if (update_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+      if (HWND other = FindWindowW(L"GoldenEye007Update", nullptr)) {
+        ShowWindow(other, SW_RESTORE);
+        SetForegroundWindow(other);
+      }
+      CloseHandle(update_mutex);
+      CoUninitialize();
+      return 0;
+    }
+    LogTo(p.logs);
+    const int code = RunUpdateWindow(instance, p);
+    if (update_mutex) {
+      ReleaseMutex(update_mutex);
+      CloseHandle(update_mutex);
+    }
+    CoUninitialize();
+    return code;
+  }
 
   // The normal case: everything is in place, so start the game at once.
   std::wstring missing;
@@ -100,6 +161,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   if (!installed) {
     RecoverInterruptedSwap(p);
     installed = IsInstalled(p, &missing);
+  }
+  if (installed && !setup && options.package.empty() && p.custom_userdata &&
+      GetFileAttributesW(p.userdata.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    // A saves folder chosen in setup that is gone (a drive not connected):
+    // never start the game with empty saves in its place.
+    LogTo(p.logs);
+    Log(L"The saves folder is missing: " + p.userdata.wstring());
+    const std::wstring text = L"GoldenEye 007 can't find your saves and settings folder:\n\n" + p.userdata.wstring() +
+                              L"\n\nConnect the drive it is on and try again, or press OK to open setup "
+                              L"and choose another folder.";
+    if (MessageBoxW(nullptr, text.c_str(), L"GoldenEye 007", MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+      CoUninitialize();
+      return 1;
+    }
+    setup = true;
   }
   if (installed && !setup && options.package.empty()) {
     if (GetFileAttributesW(p.config.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -137,7 +213,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   LogTo(p.logs);
   options.forced = installed;
   options.reason = installed ? L"--setup" : L"missing " + missing;
-  const int code = unattended ? RunUnattended(p, options, extras) : RunSetupWindow(instance, p, options);
+  const int code = unattended ? RunUnattended(p, options, extras, saves_folder) : RunSetupWindow(instance, p, options);
   if (mutex) {
     ReleaseMutex(mutex);
     CloseHandle(mutex);

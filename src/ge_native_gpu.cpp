@@ -34,10 +34,13 @@
 #include <thread>
 #include <cmath>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -46,7 +49,7 @@
 #include "ge_native_vk_out.h"
 #include <rex/ui/presenter_graphics_system.h>
 namespace ge {
-int ActiveRenderScale();  // ge_native_menu.cpp
+float ActiveRenderScale();  // ge_native_menu.cpp
 bool BackdropActiveNow();  // ge_native_menu.cpp: the desk goes behind this frame
 void PersistSettings();
 [[noreturn]] void RestartSelf();  // ge_hooks.cpp
@@ -56,6 +59,10 @@ void PersistSettings();
 std::atomic<int> g_native_aniso{3};
 void SetNativeAnisotropy(int value) { g_native_aniso.store(value, std::memory_order_relaxed); }
 int NativeAnisotropy() { return g_native_aniso.load(std::memory_order_relaxed); }
+// True while the game draws a player who has no view on this PC (another PC's
+// player in a LAN match; ge_hooks.cpp ge_view_turn_begin). The game places that
+// view off screen, where the 360 clips it; here its draws are dropped.
+extern bool g_hidden_view;
 }  // namespace ge
 #include <rex/cvar.h>
 #include <rex/hook.h>
@@ -75,12 +82,20 @@ int NativeAnisotropy() { return g_native_aniso.load(std::memory_order_relaxed); 
 
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
+#include <psapi.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 
 #define XXH_INLINE_ALL
 #include <xxhash.h>
+
+#if __has_include("renderdoc_app.h")  // test frame captures (renderdoc_tick)
+#include "renderdoc_app.h"
+#define GE_HAS_RENDERDOC 1
+#else
+#define GE_HAS_RENDERDOC 0
+#endif
 
 REXCVAR_DEFINE_BOOL(gpu_native, true, "GPU",
                     "Draw with the native renderer (false: the classic Xenos renderer of 0.9.6c and before)");
@@ -99,6 +114,10 @@ REXCVAR_DEFINE_BOOL(gpu_native_presenter, true, "GPU",
                     "scaling) instead of a swap chain of its own");
 REXCVAR_DEFINE_BOOL(gpu_native_debug_layer, false, "GPU",
                     "Native renderer test: enable the D3D12 debug layer and log its messages");
+REXCVAR_DEFINE_INT32(gpu_native_test_remove, 0, "GPU",
+                     "Native renderer test: remove the D3D12 device (as a driver reset does) after this many frames");
+REXCVAR_DEFINE_BOOL(gpu_native_dred, true, "GPU",
+                    "Native renderer: D3D12 breadcrumbs and page-fault data, logged if the graphics device is lost");
 REXCVAR_DEFINE_INT32(gpu_native_trace_frame, 0, "GPU",
                      "Native renderer test: log every draw, clear, resolve and target change of this frame (0 = off)");
 REXCVAR_DEFINE_BOOL(gpu_native_dump_textures, false, "GPU",
@@ -107,8 +126,8 @@ REXCVAR_DEFINE_BOOL(gpu_native_half_pixel, true, "GPU",
                     "Native renderer: shift geometry half a pixel to match the 360's pixel centres");
 REXCVAR_DEFINE_BOOL(gpu_native_all_mips, false, "GPU",
                     "Native renderer test: build a full mip chain for every texture");
-REXCVAR_DEFINE_INT32(gpu_native_msaa, 1, "GPU",
-                     "Native renderer: scene MSAA samples, 1 (off, the lightest), 2 or 4 (as the Xbox 360); "
+REXCVAR_DEFINE_INT32(gpu_native_msaa, 4, "GPU",
+                     "Native renderer: scene MSAA samples, 1 (off, the lightest), 2 or 4 (as the Xbox 360, the default); "
                      "the Video page's Anti-Aliasing row, applied at once");
 REXCVAR_DEFINE_BOOL(gpu_native_log_creation, false, "GPU",
                     "Native renderer test: log every pipeline and texture created");
@@ -116,12 +135,27 @@ REXCVAR_DEFINE_BOOL(gpu_native_bc_textures, true, "GPU",
                     "Native renderer: keep DXT textures compressed (BC1-3) with the game's own mips");
 REXCVAR_DEFINE_BOOL(gpu_native_depth_copy, true, "GPU",
                     "Native renderer: copy the scene depth for depth resolves (off: the last clear value)");
+REXCVAR_DEFINE_BOOL(gpu_native_depth_copy_intel, false, "GPU",
+                    "Native renderer: copy the scene depth on Intel integrated graphics too (it hung an HD 620)");
 REXCVAR_DEFINE_BOOL(gpu_native_skip_resolves, false, "GPU",
                     "Native renderer test: ignore resolves (wrong picture; for timing only)");
 REXCVAR_DEFINE_INT32(gpu_native_profile_frame, 0, "GPU",
                      "Native renderer test: GPU-time every draw, clear and resolve of this frame and log the costliest");
 REXCVAR_DEFINE_DOUBLE(gpu_native_long_frame_ms, 25.0, "GPU",
                       "Native renderer test: with gpu_native_frame_stats, log frames longer than this");
+// Measured against the classic renderer (Dam, same frame and settings): the
+// native renderer's textures came out ~0.5 mip level sharper (7% more fine
+// detail, a more jagged PP7 highlight); +0.5 matches classic's detail.
+REXCVAR_DEFINE_BOOL(gpu_native_rdc_capture, false, "GPU",
+                    "Test: capture the next frame with RenderDoc when it is attached");
+REXCVAR_DEFINE_DOUBLE(gpu_native_lod_bias, 0.5, "GPU",
+                      "Native renderer: added to every texture's mip LOD bias (0.5 = classic's sharpness; 0 = sharper)");
+REXCVAR_DEFINE_STRING(gpu_native_fxaa, "none", "GPU",
+                      "Native renderer: FXAA on top of the MSAA, as the classic renderer's swap_post_effect: none, "
+                      "fxaa or fxaa_extreme (the Video page's FXAA row)");
+REXCVAR_DEFINE_BOOL(gpu_native_warm_modes, true, "GPU",
+                    "Native renderer: draw two hidden frames in the other graphics mode as a level starts, so the "
+                    "first switch (F / RB) doesn't stutter");
 REXCVAR_DEFINE_BOOL(gpu_native_warm_shaders, true, "GPU",
                     "Native renderer: translate a level's shaders while it loads, not at their first draw");
 REXCVAR_DEFINE_BOOL(gpu_native_stage_textures, true, "GPU",
@@ -183,6 +217,10 @@ constexpr uint32_t kDevVertexDecl = 11812;
 constexpr uint32_t kDevPixelShader = 12684;
 constexpr uint32_t kDevVertexShader = 12688;
 constexpr uint32_t kDevViewport = 12640;    // X, Y, W, H, MinZ, MaxZ (floats)
+// The device's register shadows are the GPU packets back to back: values
+// 0x2100-0x2114 at 10444, program 0x2180-0x2184, control 0x2200-0x220B at
+// 10548, tessellator 0x2280-0x2294, misc from 0x2300 at 10680.
+constexpr uint32_t kDevVtxCntl = 10688;     // PA_SU_VTX_CNTL (0x2302): bit 0 = pixel centre
 
 // --- native device ----------------------------------------------------------
 
@@ -198,7 +236,8 @@ constexpr uint32_t kGuestW = 1280, kGuestH = 720;
 // The native renderer's API this run: Vulkan when gpu_native_api says so, or
 // when Direct3D 12 could not start on auto.
 bool g_vulkan = false;
-uint32_t g_scene_scale = 1, g_scene_w = kGuestW, g_scene_h = kGuestH;
+float g_scene_scale = 1.0f;  // 1, 1.5 (1920x1080), 2 or 3
+uint32_t g_scene_w = kGuestW, g_scene_h = kGuestH;
 constexpr RenderFormat kSceneFormat = RenderFormat::B8G8R8A8_UNORM;
 
 // A vertex input. For declarations: stream = D3D stream, type = D3DDECLTYPE.
@@ -307,6 +346,8 @@ struct Native {
   std::vector<Retired> retired;  // returned to their pool 2 frames later
   struct RetiredTexture { uint64_t frame; std::unique_ptr<RenderTexture> texture; uint32_t slot; };
   std::vector<RetiredTexture> retired_textures;  // re-uploaded dynamic textures: freed kFrames frames later
+  struct RetiredSet { uint64_t frame; std::unique_ptr<RenderDescriptorSet> set; };
+  std::vector<RetiredSet> retired_sets;  // replaced depth-copy sets: a frame in flight may still use them
   std::vector<uint32_t> free_slots;
   BufferPool vertex_pool, index_pool;
   std::unique_ptr<RenderCommandSemaphore> acquire;
@@ -581,6 +622,9 @@ GpuAlloc pool_alloc_impl(BufferPool& pool, uint64_t size) {
 }
 
 // Back to its pool's free list once no frame in flight can use it.
+// Converted vertex and index data kept on the GPU (see end_frame) up to this.
+constexpr uint64_t kGeometryBudget = 256ull << 20;
+
 void retire(BufferPool& pool, GpuAlloc& a) {
   if (!a) return;
   g.retired.push_back({g.frames, &pool, a});
@@ -704,7 +748,7 @@ cbuffer push_consts : register(b0) {
   float uv_scale_x, uv_scale_y, uv_offset_x, uv_offset_y;
   float key_r, key_g, key_b, key_tolerance;
   uint layout_4x3;
-  uint mode;  // 1 backdrop, 2 boot cover (all black), 4 colour grade, 8 gamma ramp
+  uint mode;  // 1 backdrop, 2 boot cover (all black), 4 colour grade, 8 gamma ramp, 16 FXAA, 32 FXAA extreme
   float brightness, contrast, saturation, vibrance, temperature, gamma_;
   float tint_r, tint_g, tint_b, tint_strength;
 };
@@ -805,13 +849,44 @@ float3 grade(float3 c) {
   return saturate(c);
 }
 
+// FXAA as the classic renderer's (the SDK's swap FXAA: 16 = normal, 32 =
+// extreme), on the frame before the gamma ramp.
+float fxaa_luma(float2 uv) { return dot(src.SampleLevel(image_sampler, uv, 0.0).rgb, float3(0.299, 0.587, 0.114)); }
+
+float3 fxaa(uint2 id, bool extreme) {
+  float edge = extreme ? 0.063 : 0.166, edge_min = extreme ? 0.0312 : 0.0833, span_max = extreme ? 12.0 : 8.0;
+  float2 texel = 1.0 / float2(size);
+  float2 uv = (float2(id) + 0.5) * texel;
+  float3 rgbm = src.SampleLevel(image_sampler, uv, 0.0).rgb;
+  float luma_m = dot(rgbm, float3(0.299, 0.587, 0.114));
+  float luma_nw = fxaa_luma(uv + float2(-texel.x, -texel.y));
+  float luma_ne = fxaa_luma(uv + float2(texel.x, -texel.y));
+  float luma_sw = fxaa_luma(uv + float2(-texel.x, texel.y));
+  float luma_se = fxaa_luma(uv + float2(texel.x, texel.y));
+  float luma_min = min(luma_m, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
+  float luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
+  [branch] if (luma_max - luma_min < max(edge_min, luma_max * edge)) return rgbm;
+  float2 dir;
+  dir.x = -((luma_nw + luma_ne) - (luma_sw + luma_se));
+  dir.y = ((luma_nw + luma_sw) - (luma_ne + luma_se));
+  float reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * (0.25 * 0.125), 1.0 / 128.0);
+  float rcp_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+  dir = clamp(dir * rcp_min, -span_max, span_max) * texel;
+  float3 rgb_a = 0.5 * (src.SampleLevel(image_sampler, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
+                        src.SampleLevel(image_sampler, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
+  float3 rgb_b = rgb_a * 0.5 + 0.25 * (src.SampleLevel(image_sampler, uv + dir * -0.5, 0.0).rgb +
+                                       src.SampleLevel(image_sampler, uv + dir * 0.5, 0.0).rgb);
+  float luma_b = dot(rgb_b, float3(0.299, 0.587, 0.114));
+  return (luma_b < luma_min || luma_b > luma_max) ? rgb_a : rgb_b;
+}
+
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
   [branch] if (id.x >= size.x || id.y >= size.y) return;
   [branch] if (mode & 2u) {
     dst[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
     return;
   }
-  float3 c = src[id.xy].rgb;
+  float3 c = (mode & 48u) ? fxaa(id.xy, (mode & 32u) != 0u) : src[id.xy].rgb;
   // The game's display gamma ramp, as the Xenos path applies its 256-entry
   // table before the port's own passes (the desk picture is not ramped).
   [branch] if (mode & 8u) {
@@ -1085,6 +1160,13 @@ int fill_output_constants(OutputConstants& c, const BackdropFn& backdrop) {
       // 16:9 folder outline, and the desk covered the 4:3 folder's right side.
       c.layout_4x3 = shown < 1.55f ? 1u : 0u;
     }
+  }
+  // FXAA on top of the scene's MSAA, as the classic renderer's Anti-Aliasing
+  // setting: not on the front end's desk (its colour key needs exact pixels).
+  if (!(c.mode & 3u)) {
+    const std::string fxaa = REXCVAR_GET(gpu_native_fxaa);
+    if (fxaa == "fxaa") c.mode |= 16;
+    else if (fxaa == "fxaa_extreme") c.mode |= 32;
   }
   if (rex::cvar::GetFlagByName("postfx_enabled") == "true") {
     c.mode |= 4;
@@ -1360,6 +1442,170 @@ bool copy_to_presenter_texture(uint32_t k) {
   return true;
 }
 
+// Last-gasp diagnostics. A lost graphics device (a driver reset after a GPU
+// hang, or the GPU running out of memory) can end the game without an
+// exception the crash log sees: a watchdog thread logs frame stalls, video
+// memory use, and the device-removed reason with D3D12's breadcrumbs (the
+// command list the GPU was in) and page-fault data, flushing each line.
+std::atomic<double> g_last_present_ms{0};
+std::atomic<uint64_t> g_present_count{0};
+
+const char* removed_reason_name(HRESULT hr) {
+  switch (hr) {
+    case DXGI_ERROR_DEVICE_HUNG: return "device hung (GPU stopped responding)";
+    case DXGI_ERROR_DEVICE_REMOVED: return "device removed";
+    case DXGI_ERROR_DEVICE_RESET: return "device reset (bad command)";
+    case DXGI_ERROR_DRIVER_INTERNAL_ERROR: return "driver internal error";
+    case DXGI_ERROR_INVALID_CALL: return "invalid call";
+    case E_OUTOFMEMORY: return "out of memory";
+    default: return "?";
+  }
+}
+
+void log_dred(ID3D12Device* dev) {
+  ID3D12DeviceRemovedExtendedData* dred = nullptr;
+  if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dred)))) {
+    REXKRNL_ERROR("GENATIVE lost: no breadcrumb data (gpu_native_dred off or unsupported)");
+    return;
+  }
+  static const char* const kOps[] = {"SetMarker", "BeginEvent", "EndEvent", "DrawInstanced", "DrawIndexedInstanced",
+                                     "ExecuteIndirect", "Dispatch", "CopyBufferRegion", "CopyTextureRegion",
+                                     "CopyResource", "CopyTiles", "ResolveSubresource", "ClearRenderTargetView",
+                                     "ClearUnorderedAccessView", "ClearDepthStencilView", "ResourceBarrier",
+                                     "ExecuteBundle", "Present", "ResolveQueryData", "BeginSubmission", "EndSubmission"};
+  auto op_name = [&](D3D12_AUTO_BREADCRUMB_OP op) {
+    return uint32_t(op) < std::size(kOps) ? std::string(kOps[op]) : fmt::format("op{}", uint32_t(op));
+  };
+  D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs = {};
+  if (const HRESULT hr = dred->GetAutoBreadcrumbsOutput(&crumbs); FAILED(hr)) {
+    REXKRNL_ERROR("GENATIVE lost: no breadcrumbs ({:08X})", uint32_t(hr));
+  } else {
+    int n = 0;
+    for (const D3D12_AUTO_BREADCRUMB_NODE* node = crumbs.pHeadAutoBreadcrumbNode; node && n < 16; node = node->pNext) {
+      const uint32_t done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
+      if (done >= node->BreadcrumbCount) continue;  // finished command lists say nothing
+      ++n;
+      std::string ops;
+      for (uint32_t i = done > 3 ? done - 3 : 0; i < std::min(node->BreadcrumbCount, done + 4); ++i)
+        ops += fmt::format("{}{}{}", i == done ? " [" : " ", op_name(node->pCommandHistory[i]), i == done ? "]" : "");
+      REXKRNL_ERROR("GENATIVE lost: command list {} finished {} of {} operations; around the stop:{}",
+                    node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "(unnamed)", done,
+                    node->BreadcrumbCount, ops);
+    }
+    if (!n) REXKRNL_ERROR("GENATIVE lost: every recorded command list had finished");
+  }
+  D3D12_DRED_PAGE_FAULT_OUTPUT fault = {};
+  if (const HRESULT hr = dred->GetPageFaultAllocationOutput(&fault); FAILED(hr) || !fault.PageFaultVA) {
+    REXKRNL_ERROR("GENATIVE lost: no GPU page fault recorded ({:08X})", uint32_t(hr));
+  } else {
+    std::string live, freed;
+    int k = 0;
+    for (auto* a = fault.pHeadExistingAllocationNode; a && k < 8; a = a->pNext, ++k)
+      live += fmt::format(" {}(type {})", a->ObjectNameA ? a->ObjectNameA : "?", uint32_t(a->AllocationType));
+    k = 0;
+    for (auto* a = fault.pHeadRecentFreedAllocationNode; a && k < 8; a = a->pNext, ++k)
+      freed += fmt::format(" {}(type {})", a->ObjectNameA ? a->ObjectNameA : "?", uint32_t(a->AllocationType));
+    REXKRNL_ERROR("GENATIVE lost: GPU page fault at {:X}; live there:{}; recently freed there:{}", fault.PageFaultVA,
+                  live.empty() ? " none" : live, freed.empty() ? " none" : freed);
+  }
+  dred->Release();
+}
+
+std::string memory_line(IDXGIAdapter3* adapter) {
+  PROCESS_MEMORY_COUNTERS_EX pmc = {sizeof(pmc)};
+  K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+  std::string s = fmt::format("private {} MB", pmc.PrivateUsage >> 20);
+  DXGI_QUERY_VIDEO_MEMORY_INFO local = {}, shared = {};
+  if (adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+      SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared)))
+    s += fmt::format(", video local {}/{} MB, shared {}/{} MB (used/budget)", local.CurrentUsage >> 20,
+                     local.Budget >> 20, shared.CurrentUsage >> 20, shared.Budget >> 20);
+  return s;
+}
+
+// Depth resolves get the real scene depth (a compute copy). Not on Intel
+// integrated graphics: an HD 620 (driver 31.0.101.2145) hung every 5-30 minutes
+// in Dam on the draw that reads that copy back; the depth is cleared right
+// after it, so the resolve's clear value draws the same.
+bool g_depth_copy = true;
+
+void choose_depth_copy() {
+  const RenderDeviceDescription& d = g.device->getDescription();
+  const bool intel_igpu = d.vendor == RenderDeviceVendor::INTEL &&
+                          (d.type == RenderDeviceType::INTEGRATED || d.dedicatedVideoMemory < (1ull << 30));
+  g_depth_copy = REXCVAR_GET(gpu_native_depth_copy) && (!intel_igpu || REXCVAR_GET(gpu_native_depth_copy_intel));
+  if (intel_igpu) REXKRNL_INFO("GENATIVE Intel integrated graphics: depth copy {}", g_depth_copy ? "on" : "off");
+}
+
+ID3D12Device* g_watch_dev = nullptr;
+IDXGIAdapter3* g_watch_adapter = nullptr;
+std::mutex g_lost_mutex;
+bool g_lost_reported = false;
+
+// Logs the device-removed reason and the breadcrumbs once, from whichever
+// thread notices first (the watchdog, or the presenter's loss callback,
+// which ends the process right after).
+void report_device_lost() {
+  std::lock_guard<std::mutex> lock(g_lost_mutex);
+  if (g_lost_reported || !g_watch_dev) return;
+  const HRESULT hr = g_watch_dev->GetDeviceRemovedReason();
+  if (hr == S_OK) return;
+  g_lost_reported = true;
+  REXKRNL_ERROR("GENATIVE graphics device lost: {:08X} {} after {} frames, stage {}; {}", uint32_t(hr),
+                removed_reason_name(hr), g_present_count.load(), g32(0x82423E00u), memory_line(g_watch_adapter));
+  rex::FlushLogging();
+  log_dred(g_watch_dev);
+  rex::FlushLogging();
+}
+
+void start_watchdog() {
+  ID3D12Device* dev = nullptr;
+  IDXGIAdapter3* adapter = nullptr;
+  if (!g_vulkan) {
+    dev = static_cast<D3D12Device*>(g.device.get())->d3d;
+    IDXGIFactory4* factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+      factory->EnumAdapterByLuid(dev->GetAdapterLuid(), IID_PPV_ARGS(&adapter));
+      factory->Release();
+    }
+  }
+  g_watch_dev = dev;
+  g_watch_adapter = adapter;
+  std::thread([dev, adapter] {
+    double stall_logged = 0;
+    double last_mem = 0;
+    for (;;) {
+      Sleep(250);
+      const double now = now_ms(), last = g_last_present_ms.load();
+      if (const int at = REXCVAR_GET(gpu_native_test_remove); dev && at > 0 && g_present_count.load() >= uint64_t(at)) {
+        static bool removed = false;
+        ID3D12Device5* d5 = nullptr;
+        if (!removed && SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d5)))) {
+          REXKRNL_WARN("GENATIVE test: removing the graphics device");
+          rex::FlushLogging();
+          d5->RemoveDevice();
+          d5->Release();
+        }
+        removed = true;
+      }
+      if (dev && dev->GetDeviceRemovedReason() != S_OK) {
+        report_device_lost();
+        return;
+      }
+      if (last > 0 && now - last > 1500 && stall_logged != last) {
+        stall_logged = last;
+        REXKRNL_WARN("GENATIVE no frame for {:.0f} ms (after {} frames, stage {}); {}", now - last,
+                     g_present_count.load(), g32(0x82423E00u), memory_line(adapter));
+        rex::FlushLogging();
+      }
+      if (now - last_mem > 60000) {
+        last_mem = now;
+        REXKRNL_INFO("GENATIVE memory: {}", memory_line(adapter));
+      }
+    }
+  }).detach();
+}
+
 bool ensure_device() {
   if (g.swapchain || g.out.presenter) return true;
   if (g.failed) return false;
@@ -1414,9 +1660,9 @@ bool ensure_device() {
   // presenter. Present(1) left frames queued behind vblanks: the game thread
   // waited 13-36 ms for a frame whose GPU work took 0.5 ms. Three buffers so
   // rendering never waits for the one being scanned out.
-  g_scene_scale = uint32_t(std::clamp(ge::ActiveRenderScale(), 1, 3));
-  g_scene_w = kGuestW * g_scene_scale;
-  g_scene_h = kGuestH * g_scene_scale;
+  g_scene_scale = std::clamp(ge::ActiveRenderScale(), 1.0f, 3.0f);
+  g_scene_w = uint32_t(std::lround(kGuestW * g_scene_scale));
+  g_scene_h = uint32_t(std::lround(kGuestH * g_scene_scale));
   REXKRNL_INFO("GENATIVE scene {}x{} (render scale {}x)", g_scene_w, g_scene_h, g_scene_scale);
   if (g_vulkan ? !setup_presenter_output_vk() : !setup_presenter_output()) {
     g.out = {};
@@ -1430,6 +1676,8 @@ bool ensure_device() {
   g.cmd = g.cmds[0].get();
   g.fence = g.fences[0].get();
   g.acquire = g.device->createCommandSemaphore();
+  choose_depth_copy();
+  start_watchdog();
   if (g.swapchain) create_swap_framebuffers();
 
   // Binding model expected by XenosRecomp's shader_common.h: bindless
@@ -1490,6 +1738,8 @@ bool ensure_device() {
   // device+10940, has msaa_samples = 2): the scene and its depth match, and
   // resolves / present average the samples.
   g.msaa.sampleCount = pick_msaa();
+  REXKRNL_INFO("GENATIVE anti-aliasing: {}x MSAA (gpu_native_msaa {})", uint32_t(g.msaa.sampleCount),
+               REXCVAR_GET(gpu_native_msaa));
   create_scene_targets();
 
   // Slot 0 of the texture heap: 1x1 white, sampled by anything not yet supported.
@@ -1857,7 +2107,7 @@ void decode_element(const Element& el, uint32_t addr, uint32_t endian, uint8_t* 
     if (sign && ((raw >> (bits - 1)) & 1)) v -= int64_t(1) << bits;
     u[c] = uint32_t(v);
     float x = float(v);
-    if (!integer) x = sign ? std::max(x / float((1 << (bits - 1)) - 1), -1.0f) : x / float((int64_t(1) << bits) - 1);
+    if (!integer) x =sign ? std::max(x / float((1 << (bits - 1)) - 1), -1.0f) : x / float((int64_t(1) << bits) - 1);
     f[c] = x * scale;
   };
   switch (fmt) {
@@ -1924,9 +2174,12 @@ void decode_element(const Element& el, uint32_t addr, uint32_t endian, uint8_t* 
 
 // Physical address -> a guest address the CPU can read. Physical memory shows
 // up through several aliases and not every page is mapped in every one: the
-// 0xA0000000 view, the 0xE0000000 view (whose CPU addresses are 4 KB behind
-// the physical address), and 0xC0000000. Pick the first whose first and last
-// bytes of [phys, phys+size) can be read.
+// 0xA0000000, 0xE0000000 and 0xC0000000 views, all at view + phys in the
+// membase. (Guest pointers into the 0xE0000000 view are 4 KB behind: that is
+// gpu_view's +0x1000, not this.) Pick the first whose first and last bytes of
+// [phys, phys+size) can be read. A vertex buffer running past the A view's
+// mapped pages used to fall back to view + phys - 4 KB: the Rare logo read
+// from 4 KB early and drew as a flat sliver.
 bool readable_seh(uint32_t a, uint32_t b) {
   __try {
     volatile uint8_t x = gmem()[a];
@@ -1941,7 +2194,7 @@ bool readable_seh(uint32_t a, uint32_t b) {
 uint32_t cpu_view_of_physical(uint32_t phys, uint32_t size) {
   if (!phys) return 0;
   const uint32_t last = size ? size - 1 : 0;
-  for (uint32_t base : {0xA0000000u + phys, 0xE0000000u + phys - 0x1000u, 0xC0000000u + phys})
+  for (uint32_t base : {0xA0000000u + phys, 0xE0000000u + phys, 0xC0000000u + phys})
     if (readable_seh(base, base + last)) return base;
   return 0;
 }
@@ -2166,10 +2419,16 @@ struct PreparedTexture {
 // DXT1/3/5 textures go to the GPU compressed (BC1/2/3), with the game's own mip
 // chain: level 0 at the base address, levels 1.. one after another from the mip
 // address, each padded to 32x32-block tiles and 4 KB. From the first level
-// with a side of 16 texels or less they're packed together on the 360 and
-// aren't taken (the host chain stops before them; dumps showed those levels
-// garbled when only the longer side was checked). Power-of-two sizes with the
-// plain swizzle only; returns false to leave the texture to the RGBA path.
+// with a side of 16 texels or less they're packed together into one tile (the
+// mip tail), each at its own offset, as the classic renderer reads them. They
+// used to be left out, so small textures had no mips at all: the PP7's 64x32
+// texture sampled only its sharp top level on the slide's edge-on bevel and
+// drew a bright dotted line (issue #17). Sizes that aren't powers of two (the
+// PP7's 24x64 and 64x24 parts) store their mips as levels of the size rounded
+// up to powers of two, as the SDK's GetGuestTextureLayout reads them; they used
+// to go to the RGBA path, whose box-filtered mips differ from the game's and
+// broke the slide's thin side line into dashes. The plain swizzle and a base
+// level of whole blocks only; returns false to leave the texture to the RGBA path.
 bool prepare_bc(const uint32_t* f, uint32_t addr, uint32_t tex, PreparedTexture& p) {
   constexpr uint32_t swizzle_identity = 0x688;
   const uint32_t fmt = f[1] & 0x3F, endian = (f[1] >> 6) & 3;
@@ -2178,21 +2437,45 @@ bool prepare_bc(const uint32_t* f, uint32_t addr, uint32_t tex, PreparedTexture&
   const uint32_t pitch = ((f[0] >> 22) & 0x1FF) * 32, swizzle = (f[3] >> 1) & 0xFFF;
   if ((fmt != 18 && fmt != 19 && fmt != 20) || swizzle != swizzle_identity || !REXCVAR_GET(gpu_native_bc_textures))
     return false;
+  if (width % 4 || height % 4) return false;  // the host's BCn base level is whole blocks
   const bool pow2 = (width & (width - 1)) == 0 && (height & (height - 1)) == 0;
-  if (!pow2 || width < 4 || height < 4) return false;
+  if (!pow2 && !tiled) return false;  // (linear mips: the RGBA path's rebuilt chain, as before)
   const uint32_t bpb = fmt == 18 ? 8 : 16;
   p.format = fmt == 18 ? RenderFormat::BC1_UNORM : fmt == 19 ? RenderFormat::BC2_UNORM : RenderFormat::BC3_UNORM;
   p.width = width; p.height = height; p.block_bytes = bpb; p.block = 4;
   const uint32_t mip_phys = f[5] & 0xFFFFF000u, guest_last = (f[4] >> 6) & 0xF;
+  const auto log2_ceil = [](uint32_t v) { uint32_t l = 0; while ((1u << l) < v) ++l; return l; };
+  const auto blocks = [](uint32_t texels) { return std::max(1u, (texels + 3) / 4); };
+  // Mips are stored (pitch, tiles, size) as levels of the base size rounded up to powers of two.
+  const uint32_t pow2_w = 1u << log2_ceil(width), pow2_h = 1u << log2_ceil(height);
+  // The packed mip tail: from the first level whose shorter side is 16 texels or
+  // less, the remaining levels share one 32x32-block tile at the address that
+  // level would have, each at its own offset (the SDK's GetPackedMipOffset).
+  const bool packed_mips = (f[5] >> 11) & 1;
+  const uint32_t min_log = std::min(log2_ceil(width), log2_ceil(height));
+  const uint32_t packed_level = packed_mips ? (min_log > 4 ? min_log - 4 : 0) : 32;
   uint32_t levels = 1;
   if (tiled && mip_phys)
-    while (levels <= guest_last && std::min(width >> levels, height >> levels) > 16) ++levels;
+    while (levels <= guest_last && std::max(width >> levels, height >> levels) >= 1) ++levels;
   const uint32_t mip_addr = levels > 1 ? (mip_phys >= 0xE0000000u ? gpu_view(mip_phys) : cpu_view_of_physical(mip_phys & 0x1FFFFFFFu, 4096))
                                        : 0;
   if (levels > 1 && !mip_addr) levels = 1;
+  // Block offset of level l inside the packed tail.
+  const auto packed_offset = [&](uint32_t l, uint32_t& bx, uint32_t& by) {
+    const uint32_t lw = log2_ceil(width), lh = log2_ceil(height);
+    const uint32_t base = min_log > 4 ? min_log - 4 : 0, pm = l - base;
+    uint32_t x = 0, y = 0;
+    if (pm < 3) {
+      if (lw > lh) y = 16 >> pm; else x = 16 >> pm;
+    } else {
+      if (lw > lh) x = (1u << (lw - base)) >> (pm - 2); else y = (1u << (lh - base)) >> (pm - 2);
+    }
+    bx = x / 4;
+    by = y / 4;
+  };
   size_t total = 0;
   for (uint32_t l = 0; l < levels; ++l) {
-    const uint32_t w = width >> l, h = height >> l, bw = std::max(1u, w / 4), bh = std::max(1u, h / 4);
+    const uint32_t w = std::max(1u, width >> l), h = std::max(1u, height >> l), bw = blocks(w), bh = blocks(h);
     const uint32_t row_pitch = (bw * bpb + 255) & ~255u;
     p.levels.push_back({w, h, bh, row_pitch, total});
     total += size_t(row_pitch) * bh;
@@ -2201,11 +2484,16 @@ bool prepare_bc(const uint32_t* f, uint32_t addr, uint32_t tex, PreparedTexture&
   uint32_t level_addr = addr;
   for (uint32_t l = 0; l < levels; ++l) {
     const PreparedTexture::Level& lv = p.levels[l];
-    const uint32_t bw = std::max(1u, lv.w / 4), bh = lv.rows;
-    const uint32_t pitch_blocks = l == 0 ? std::max(pitch / 4, bw) : bw;
+    const uint32_t bw = blocks(lv.w), bh = lv.rows;
+    const uint32_t stored_bw = blocks(pow2_w >> l), stored_bh = blocks(pow2_h >> l);
+    const bool in_tail = l >= 1 && l >= packed_level;
+    // A level in the packed tail is addressed within the tail level's tiles.
+    const uint32_t tail = std::max(packed_level, 1u);
+    uint32_t pitch_blocks = l == 0 ? std::max(pitch / 4, bw) : in_tail ? blocks(pow2_w >> tail) : stored_bw;
     if (l == 1) level_addr = mip_addr;
     uint32_t ox = 0, oy = 0;
     if (l == 0) packed_base_offset(f, width, height, 4, ox, oy);
+    else if (in_tail) packed_offset(l, ox, oy);
     if (!untile_blocks_seh(level_addr, endian, tiled, bw, bh, pitch_blocks, bpb, p.data.data() + lv.offset, lv.row_pitch,
                            ox, oy)) {
       if (l == 0) return true;  // handled, failed
@@ -2218,8 +2506,8 @@ bool prepare_bc(const uint32_t* f, uint32_t addr, uint32_t tex, PreparedTexture&
                              lv.w * 4, ox, oy))
         dump_texture(tex + l * 0x10000000u, fmt, lv.w, lv.h, rgba.data(), lv.w * 4);
     }
-    if (l >= 1) {  // next level: this one's 32x32-block tiles, 4 KB aligned
-      const uint64_t size = uint64_t((bw + 31) & ~31u) * ((bh + 31) & ~31u) * bpb;
+    if (l >= 1 && !in_tail) {  // next level: this one's 32x32-block tiles, 4 KB aligned (the tail stays put)
+      const uint64_t size = uint64_t((stored_bw + 31) & ~31u) * ((stored_bh + 31) & ~31u) * bpb;
       level_addr += uint32_t((size + 4095) & ~4095ull);
     }
   }
@@ -2603,13 +2891,17 @@ bool texture_pending(uint32_t tex) {
 uint32_t sampler_slot(uint32_t dev, uint32_t sampler, uint32_t tex) {
   if (!tex) return 0;
   const uint32_t fetch = dev + 1152 + sampler * 24;
-  const uint32_t d0 = g32(fetch), d3 = g32(fetch + 12), d4 = g32(fetch + 16);
+  const uint32_t d0 = g32(fetch), d3 = g32(fetch + 12), d4 = g32(fetch + 16), d5 = g32(fetch + 20);
   const uint32_t clamp_x = (d0 >> 10) & 7, clamp_y = (d0 >> 13) & 7, mag = (d3 >> 19) & 3, min = (d3 >> 21) & 3;
   const uint32_t mip = (d3 >> 23) & 3, mip_min = (d4 >> 2) & 0xF, mip_max = std::max((d4 >> 6) & 0xF, mip_min);
   const int32_t bias = int32_t(d4 << 10) >> 22;  // bits 12-21, sign-extended
   const int32_t override_aniso = ge::g_native_aniso.load(std::memory_order_relaxed);
   uint32_t aniso = (d3 >> 25) & 7;
-  if (override_aniso > -1 && override_aniso < 6 && mip != 2 && mag == 1 && min == 1 && mip_max > 0) aniso = uint32_t(override_aniso);
+  // As the classic renderer: the Texture Filtering setting applies only to a
+  // texture that really has mips (a mip address; without one the fetch
+  // constant's mip range is ignored and the game's own anisotropy stays).
+  const bool has_mips = (d5 >> 12) != 0 && mip_max > mip_min;
+  if (override_aniso > -1 && override_aniso < 6 && mip != 2 && mag == 1 && min == 1 && has_mips) aniso = uint32_t(override_aniso);
   aniso = std::min<uint32_t>(aniso, 5);
   const uint64_t key = uint64_t(clamp_x) | clamp_y << 3 | mag << 6 | min << 8 | mip << 10 | aniso << 12 | mip_min << 15 |
                        mip_max << 19 | uint64_t(uint32_t(bias) & 0x3FF) << 23;
@@ -2632,7 +2924,7 @@ uint32_t sampler_slot(uint32_t dev, uint32_t sampler, uint32_t tex) {
     sd.anisotropyEnabled = true;
     sd.maxAnisotropy = 1u << (aniso - 1);
   }
-  sd.mipLODBias = float(bias) / 32.0f;
+  sd.mipLODBias = float(bias) / 32.0f + float(REXCVAR_GET(gpu_native_lod_bias));
   sd.minLOD = float(mip_min);
   sd.maxLOD = mip == 2 ? float(mip_min) : float(mip_max);  // base map: no mips
   sd.addressU = addr(clamp_x);
@@ -2721,6 +3013,17 @@ RenderBlend to_blend(uint8_t b) {
     default: return RenderBlend::ONE;
   }
 }
+// D3D12/Vulkan reject colour factors in the alpha blend; on the Xbox 360 a
+// colour factor used for alpha reads that colour's alpha, so it is the same.
+RenderBlend to_blend_alpha(uint8_t b) {
+  switch (b) {
+    case 4: return RenderBlend::SRC_ALPHA;
+    case 5: return RenderBlend::INV_SRC_ALPHA;
+    case 8: return RenderBlend::DEST_ALPHA;
+    case 9: return RenderBlend::INV_DEST_ALPHA;
+    default: return to_blend(b);
+  }
+}
 RenderBlendOperation to_blend_op(uint8_t o) {
   switch (o) {
     case 1: return RenderBlendOperation::SUBTRACT;
@@ -2762,6 +3065,99 @@ bool decode_vertices_seh(const Element* els, size_t n_els, const Source* srcs, c
     return false;
   }
   return true;
+}
+
+// Helper threads for converting big meshes: the game thread waits for them in
+// the draw, so nothing else touches guest memory meanwhile. A level's big
+// meshes (17-43k vertices in Dam) cost ~10 ms each on one core; the first
+// switch to the other graphics mode converted dozens in one frame.
+class DecodeWorkers {
+ public:
+  static DecodeWorkers& get() {
+    static DecodeWorkers* w = new DecodeWorkers;  // never destroyed: threads live as long as the process
+    return *w;
+  }
+  uint32_t count() const { return uint32_t(threads_.size()) + 1; }
+  // Runs fn(0..jobs-1) on the helpers and this thread; returns when all are done.
+  void run(uint32_t jobs, const std::function<void(uint32_t)>& fn) {
+    if (threads_.empty() || jobs < 2) {
+      for (uint32_t i = 0; i < jobs; ++i) fn(i);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      fn_ = &fn;
+      jobs_ = jobs;
+      next_ = 0;
+      left_ = jobs;
+      ++generation_;
+    }
+    wake_.notify_all();
+    work();
+    std::unique_lock<std::mutex> lock(mutex_);
+    done_.wait(lock, [&] { return left_ == 0; });
+    fn_ = nullptr;
+  }
+
+ private:
+  DecodeWorkers() {
+    const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
+    const uint32_t helpers = std::min(7u, hw > 2 ? hw - 2 : 0u);
+    for (uint32_t i = 0; i < helpers; ++i)
+      threads_.emplace_back([this] {
+        uint64_t seen = 0;
+        for (;;) {
+          {
+            std::unique_lock<std::mutex> lock(mutex_);
+            wake_.wait(lock, [&] { return generation_ != seen; });
+            seen = generation_;
+          }
+          work();
+        }
+      });
+    for (auto& t : threads_) t.detach();
+  }
+  // Jobs are claimed under the lock with the function they belong to, so a
+  // helper late from one run can never call it for another.
+  void work() {
+    for (;;) {
+      const std::function<void(uint32_t)>* fn;
+      uint32_t i;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!fn_ || next_ >= jobs_) return;
+        fn = fn_;
+        i = next_++;
+      }
+      (*fn)(i);
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (--left_ == 0) done_.notify_all();
+    }
+  }
+  std::vector<std::thread> threads_;
+  std::mutex mutex_;
+  std::condition_variable wake_, done_;
+  const std::function<void(uint32_t)>* fn_ = nullptr;
+  uint32_t jobs_ = 0, left_ = 0, next_ = 0;
+  uint64_t generation_ = 0;
+};
+
+// decode_vertices_seh, split across the helper threads for big meshes.
+bool decode_vertices(const Element* els, size_t n_els, const Source* srcs, const uint16_t* keys, size_t n_keys,
+                     uint32_t first, uint32_t vcount, uint8_t* out, uint32_t host_stride, const HostFmt* fmts,
+                     const uint32_t* offsets) {
+  constexpr uint32_t kChunk = 2048;
+  if (vcount < 2 * kChunk)
+    return decode_vertices_seh(els, n_els, srcs, keys, n_keys, first, vcount, out, host_stride, fmts, offsets);
+  const uint32_t jobs = (vcount + kChunk - 1) / kChunk;
+  std::atomic<bool> ok{true};
+  DecodeWorkers::get().run(jobs, [&](uint32_t j) {
+    const uint32_t a = j * kChunk, n = std::min(kChunk, vcount - a);
+    if (!decode_vertices_seh(els, n_els, srcs, keys, n_keys, first + a, n, out + uint64_t(a) * host_stride, host_stride,
+                             fmts, offsets))
+      ok.store(false);
+  });
+  return ok.load();
 }
 
 // --- frame ------------------------------------------------------------------
@@ -2865,6 +3261,13 @@ void begin_frame() {
     }
     g.textures_by_fetch.clear();  // (a texture still on the worker is dropped with its job)
     if (n) REXKRNL_INFO("GENATIVE stage {}: {} textures from the last stage released", stage, n);
+    // The last stage's converted geometry too (see the geometry budget in end_frame).
+    const size_t geometry = g.vertex_cache.size() + g.index_cache.size();
+    for (auto& [key, e] : g.vertex_cache) retire(g.vertex_pool, e.buffer);
+    for (auto& [key, e] : g.index_cache) retire(g.index_pool, e.buffer);
+    g.vertex_cache.clear();
+    g.index_cache.clear();
+    if (geometry) REXKRNL_INFO("GENATIVE stage {}: {} cached geometry buffers released", stage, geometry);
   }
   g.cmd->begin();
   g.layout_bound = false;
@@ -2906,7 +3309,7 @@ void set_common_state(uint32_t dev) {
   if (f[2] <= 0 || f[3] <= 0 || (g32(dev + 10572) & 0x3F) == 0) {
     f[0] = f[1] = 0; f[2] = float(kGuestW); f[3] = float(kGuestH); f[4] = 0; f[5] = 1;
   }
-  for (int i = 0; i < 4; ++i) f[i] *= float(g_scene_scale);  // guest pixels -> scene pixels
+  for (int i = 0; i < 4; ++i) f[i] *= g_scene_scale;  // guest pixels -> scene pixels
   RenderViewport viewport(f[0], f[1], f[2], f[3], f[4], f[5] > f[4] ? f[5] : 1.0f);
   g.cmd->setViewports(&viewport, 1);
   RenderRect scissor(0, 0, g_scene_w, g_scene_h);
@@ -2961,6 +3364,11 @@ void set_common_state(uint32_t dev) {
   NTRACE("  bools {:08X} alpha ref {} threshold {} sampler0 slot {} fetch d0 {:08X} d3 {:08X}", sh[64], st.alpha_ref,
          threshold, sh[48], g32(dev + 1152), g32(dev + 1152 + 12));
   if (tracing()) {
+    std::string fs;
+    for (uint32_t t = 0; t < 4; ++t)
+      fs += fmt::format(" s{} d0 {:08X} d3 {:08X} d4 {:08X}", t, g32(dev + 1152 + t * 24), g32(dev + 1152 + t * 24 + 12),
+                        g32(dev + 1152 + t * 24 + 16));
+    NTRACE("  fetch{}", fs);
     const float* c = reinterpret_cast<const float*>(g.upload_ptr + vs);
     NTRACE("  vs c0-3 [{} {} {} {}] [{} {} {} {}] [{} {} {} {}] [{} {} {} {}]", c[0], c[1], c[2], c[3], c[4], c[5], c[6],
            c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
@@ -2972,11 +3380,15 @@ void set_common_state(uint32_t dev) {
   // VIEWPORTENABLE setter: 0x43F on, 0x400 off). With the viewport transform off
   // the shader outputs window coordinates, mapped here to NDC for the target.
   const bool vte = (g32(dev + 10572) & 0x3F) != 0;
-  // The 360 puts pixel centres on whole coordinates (D3D9), D3D12 half a pixel
-  // on: everything moves right and down by half a pixel, as XenosRecomp's
-  // g_HalfPixelOffset intends (without it text lands on texel centres and
-  // comes out thinner than on Xenos).
-  const bool half = REXCVAR_GET(gpu_native_half_pixel);
+  // With PA_SU_VTX_CNTL's pixel centre at 0 (D3D9) the 360 puts pixel centres
+  // on whole coordinates, D3D12 half a pixel on: those draws move right and
+  // down by half a pixel, as XenosRecomp's g_HalfPixelOffset intends (without
+  // it text lands on texel centres and comes out thinner than on Xenos).
+  // Draws with the centre at 0.5 already match D3D12 and stay put, as on the
+  // classic renderer: offsetting them made the copy of the resolved frame
+  // into the HUD pass point-sample exactly between texels, dropping and
+  // doubling pixel columns and rows across the whole picture.
+  const bool half = REXCVAR_GET(gpu_native_half_pixel) && (g32(dev + kDevVtxCntl) & 1) == 0;
   float pos[4] = {1.0f, 1.0f, half ? 1.0f / kGuestW : 0.0f, half ? -1.0f / kGuestH : 0.0f};
   if (!vte) { pos[0] = 2.0f / kGuestW; pos[1] = -2.0f / kGuestH; pos[2] = -1.0f + pos[2]; pos[3] = 1.0f + pos[3]; }
   std::memcpy(&sh[72], pos, sizeof(pos));
@@ -3025,7 +3437,7 @@ RenderPipeline* pipeline_for(RenderShader* vs, RenderShader* ps, uint32_t decl,
   RenderBlendDesc blend = RenderBlendDesc::Copy();
   blend.blendEnabled = st.blend;
   blend.srcBlend = to_blend(st.src); blend.dstBlend = to_blend(st.dst); blend.blendOp = to_blend_op(st.op);
-  blend.srcBlendAlpha = to_blend(st.src_a); blend.dstBlendAlpha = to_blend(st.dst_a); blend.blendOpAlpha = to_blend_op(st.op_a);
+  blend.srcBlendAlpha = to_blend_alpha(st.src_a); blend.dstBlendAlpha = to_blend_alpha(st.dst_a); blend.blendOpAlpha = to_blend_op(st.op_a);
   blend.renderTargetWriteMask = st.write_mask;
   d.renderTargetBlend[0] = blend;
   d.depthEnabled = g.bound_scene && st.z_enable;
@@ -3067,6 +3479,7 @@ RenderPipeline* pipeline_for(RenderShader* vs, RenderShader* ps, uint32_t decl,
 void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* indices,
                  int32_t base_vertex, uint32_t first, uint32_t up_data, uint32_t up_stride,
                  bool restart_16 = true, uint32_t idx_addr = 0, bool idx_wide = false) {
+  if (ge::g_hidden_view) { NTRACE("hidden-view draw dropped (player {:08X})", g32(0x82F1FAACu)); return; }
   if (!ensure_device() || count == 0) return;
   begin_frame();
   const double t_start = now_ms();
@@ -3167,8 +3580,11 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
       break;
     }
     case 13:  // quad list
+      // Split along the 1-3 diagonal, as the classic renderer does (its quad
+      // geometry shader emits the strip 0, 1, 3, 2), so a quad that isn't flat
+      // or evenly lit shades the same in both.
       for (size_t i = 0; i + 3 < idx.size(); i += 4)
-        list.insert(list.end(), {idx[i], idx[i + 1], idx[i + 2], idx[i], idx[i + 2], idx[i + 3]});
+        list.insert(list.end(), {idx[i], idx[i + 1], idx[i + 3], idx[i + 1], idx[i + 2], idx[i + 3]});
       break;
     case 1: topo = RenderPrimitiveTopology::POINT_LIST; list = idx; break;
     case 2: topo = RenderPrimitiveTopology::LINE_LIST; list = idx; break;
@@ -3225,7 +3641,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
       src.addr = cpu_view_of_physical(phys, (uint32_t(lo) + vcount) * src.stride);
     } else if (el.stream < 16 && g_streams[el.stream].vb) {
       const uint32_t vb = g_streams[el.stream].vb;
-      src.addr = (g32(vb + 24) & ~3u) + g_streams[el.stream].offset;
+      src.addr = gpu_view(g32(vb + 24) & ~3u) + g_streams[el.stream].offset;  // 0xE0000000+: 4 KB on, as index buffers
       src.stride = g_streams[el.stream].stride;
       src.endian = g32(vb + 28) & 3;
     }
@@ -3272,9 +3688,9 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
   const uint64_t voff = hit ? 0 : upload_alloc(vbytes, 16);
   if (voff == UINT64_MAX) return;
   const double t_vd = now_ms();
-  const bool decoded = hit || decode_vertices_seh(els.data(), els.size(), sources.data(), keys.data(), keys.size(),
-                                                  uint32_t(lo), vcount, g.upload_ptr + voff, host_stride,
-                                                  hfmts.data(), hoffsets.data());
+  const bool decoded = hit || decode_vertices(els.data(), els.size(), sources.data(), keys.data(), keys.size(),
+                                              uint32_t(lo), vcount, g.upload_ptr + voff, host_stride, hfmts.data(),
+                                              hoffsets.data());
   g.vdecode_ms += now_ms() - t_vd;
   if (!decoded) {
     static int logged = 0;
@@ -3364,15 +3780,23 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     std::string tex;
     for (uint32_t t = 0; t < 8; ++t)
       if (g_textures[t]) tex += fmt::format(" s{}={:08X}->{} sign {:02X} fmt {}", t, g_textures[t], texture_slot(g_textures[t]), (g32(dev + 1152 + t * 24) >> 2) & 0xFF, g32(dev + 1152 + t * 24 + 4) & 0x3F);
-    NTRACE("draw#{} prim {} n {} verts {} vs {:016X} ps {:016X} z {}{} f{} cull {} blend {} {}/{}/{} mask {:X} at {} {}{}",
+    NTRACE("draw#{} prim {} n {} verts {} vs {:016X} ps {:016X} z {}{} f{} cull {} blend {} {}/{}/{} mask {:X} at {} {}{} "
+           "| rt {:08X} depth {:08X} {}",
            g.draws, prim, count, vcount, g.shaders[vs_obj].hash, g.shaders[g32(dev + kDevPixelShader)].hash,
            st.z_enable, st.z_write ? "w" : "", st.z_func, st.cull, st.blend, st.src, st.dst, st.op, st.write_mask,
-           st.alpha_test, st.alpha_func, tex);
+           st.alpha_test, st.alpha_func, tex, g.guest_rt, g.guest_depth, g.bound_scene ? "scene" : "single-sample");
     float vp[6];
     for (int i = 0; i < 6; ++i) { const uint32_t u = g32(dev + kDevViewport + i * 4); std::memcpy(&vp[i], &u, 4); }
     const float* p0 = reinterpret_cast<const float*>(g.upload_ptr + voff);
+    NTRACE("  player {:08X}", g32(0x82F1FAACu));
     NTRACE("  vte {:X} viewport {} {} {} {} {} {} pos0 {} {} {} {} (el0 usage {} fmt {})", g32(dev + 10572), vp[0], vp[1],
            vp[2], vp[3], vp[4], vp[5], p0[0], p0[1], p0[2], p0[3], els[0].usage, els[0].type & 0x3F);
+    float vps[2], gb[4];
+    for (int i = 0; i < 2; ++i) { const uint32_t u = g32(dev + 10504 + i * 8); std::memcpy(&vps[i], &u, 4); }
+    for (int i = 0; i < 4; ++i) { const uint32_t u = g32(dev + kDevVtxCntl + 4 + i * 4); std::memcpy(&gb[i], &u, 4); }
+    NTRACE("  vport scale {} {} | line {:X} aa {:X} vtx_cntl {:X} gb {} {} {} {} | copy {:X} {:08X}", vps[0], vps[1],
+           g32(dev + kDevVtxCntl - 8), g32(dev + kDevVtxCntl - 4), g32(dev + kDevVtxCntl), gb[0], gb[1], gb[2], gb[3],
+           g32(dev + kDevVtxCntl + 0x16 * 4), g32(dev + kDevVtxCntl + 0x17 * 4));
     std::string e;
     for (size_t i = 0; i < els.size() * std::min<size_t>(vcount, 4); ++i) {
       const float* v = p0 + i * 4;
@@ -3513,6 +3937,8 @@ void pace_present() {
 // frame stats line (double steps as in the 0.9.6c "ge frames" line).
 void note_present() {
   const double now = now_ms();
+  g_last_present_ms.store(now);
+  g_present_count.fetch_add(1);
   if (g.pace_last_present > 0) g.present_intervals.push_back(now - g.pace_last_present);
   g.pace_last_present = now;
   g.pace_wait_sum += g.pace_waited_ms;
@@ -3523,10 +3949,30 @@ void note_present() {
   g.last_counter = counter;
 }
 
+// Hidden warm-up of the other graphics mode. The first switch (F / RB) in a
+// level drew the other mode's models and textures for the first time, all in
+// one frame (a 30-65 ms hitch). Once per stage, when it first draws a real
+// scene, two frames are drawn in the other mode and not shown, so that work is
+// done while the level starts. The game copies its graphics setting into the
+// render flag every frame (sub_82099708, from the main loop); those two frames
+// the copy is inverted afterwards.
+struct ModeWarm {
+  uint32_t stage = 0;
+  bool done = true;
+  int left = 0;  // frames still to draw in the other mode (and hide)
+} g_mode_warm;
+constexpr uint32_t kRenderModeFlag = 0x82F0DF11u;  // 1 = classic graphics
+constexpr uint32_t kFrontEndStage = 90u;
+constexpr int kWarmFrames = 2;
+constexpr uint32_t kWarmMinDraws = 100;  // a level scene, not a loading picture
+
 void present_frame() {
   if (!ensure_device()) return;
+  const bool hide = g_mode_warm.left > 0;
   if (REXCVAR_GET(gpu_native_trace_frame) == -1)  // the test pipe's TRACE: the next frame
     rex::cvar::SetFlagByName("gpu_native_trace_frame", std::to_string(g.frames + 2));
+  if (const int32_t pf = REXCVAR_GET(gpu_native_profile_frame); pf < 0)  // test: -n = the frame n from now
+    rex::cvar::SetFlagByName("gpu_native_profile_frame", std::to_string(g.frames + 1 - pf));
   begin_frame();
   const int32_t debug = REXCVAR_GET(gpu_native_debug_clear);
   if (g.draws == 0 && debug) {
@@ -3542,7 +3988,7 @@ void present_frame() {
   if (g.out.vk) {
     // The presenter's device reads the shared frame once its GPU work is done:
     // a worker waits for that (present_to_presenter_vk), not the game thread.
-    vk_frame = copy_to_presenter_vk();
+    vk_frame = hide ? UINT32_MAX : copy_to_presenter_vk();
     have_image = vk_frame != UINT32_MAX;
     if (g.timestamps) g.cmd->writeTimestamp(g.timestamps.get(), g.slot * 2 + 1);
     g.cmd->end();
@@ -3552,7 +3998,7 @@ void present_frame() {
     p3 = now_ms();
   } else if (g.out.presenter) {
     const uint32_t k = g.out.next;
-    have_image = copy_to_presenter_texture(k);
+    have_image = !hide && copy_to_presenter_texture(k);
     if (g.timestamps) g.cmd->writeTimestamp(g.timestamps.get(), g.slot * 2 + 1);
     g.cmd->end();
     g.recording = false;
@@ -3694,23 +4140,36 @@ void present_frame() {
     if (r.slot) g.free_slots.push_back(r.slot);
     return true;
   });
+  std::erase_if(g.retired_sets, [](const auto& r) { return r.frame + kFrames <= g.frames; });
   std::erase_if(g.retired, [](const auto& r) {
     if (r.frame + kFrames > g.frames) return false;
     r.pool->free_lists[r.alloc.size_class].push_back(r.alloc);
     return true;
   });
-  if ((g.frames % 600) == 0)
+  // Converted geometry stays while the stage lasts (dropped at a stage change,
+  // begin_frame): each graphics mode has its own models, and dropping the other
+  // mode's after 10 s unused made a switch after a while convert them all again
+  // in one frame (a stutter). Past a budget, geometry unused for 10 s goes.
+  if ((g.frames % 600) == 0) {
+    uint64_t bytes = 0;
+    for (const auto& [key, e] : g.vertex_cache) bytes += e.capacity;
+    for (const auto& [key, e] : g.index_cache) bytes += e.capacity;
+    const bool over = bytes > kGeometryBudget;
+    if (over) REXKRNL_INFO("GENATIVE geometry cache {} MB over budget: unused entries released", bytes >> 20);
+    else if (REXCVAR_GET(gpu_native_frame_stats) > 0)
+      REXKRNL_INFO("GENATIVE geometry cache {} MB ({} vertex, {} index buffers)", bytes >> 20, g.vertex_cache.size(),
+                   g.index_cache.size());
     for (auto it = g.vertex_cache.begin(); it != g.vertex_cache.end();) {
-      if (g.frames - it->second.last_frame <= 600) { ++it; continue; }
+      if (!over || g.frames - it->second.last_frame <= 600) { ++it; continue; }
       retire(g.vertex_pool, it->second.buffer);
       it = g.vertex_cache.erase(it);
     }
-  if ((g.frames % 600) == 0)
     for (auto it = g.index_cache.begin(); it != g.index_cache.end();) {
-      if (g.frames - it->second.last_frame <= 600) { ++it; continue; }
+      if (!over || g.frames - it->second.last_frame <= 600) { ++it; continue; }
       retire(g.index_pool, it->second.buffer);
       it = g.index_cache.erase(it);
     }
+  }
   g.last_pipe_ms = g.pipe_ms; g.last_tex_ms = g.tex_ms; g.last_pipe_n = g.pipe_n; g.last_tex_n = g.tex_n;
   g.pipe_ms = g.tex_ms = 0; g.pipe_n = g.tex_n = 0; g.tex_requests = 0;
   if ((g.frames % 600) == 599) {
@@ -3807,7 +4266,7 @@ bool ensure_depth_pass() {
 
 void native_depth_resolve(uint32_t dest) {
   ResolvedTexture& r = g.resolved[dest];
-  if (!g.depth_written || !REXCVAR_GET(gpu_native_depth_copy)) {  // every texel is the clear value
+  if (!g.depth_written || !g_depth_copy) {  // every texel is the clear value
     const float value = g.depth_clear;
     r.depth_pending = false;
     if (r.texture && r.span == 1 && r.content == uint64_t(std::bit_cast<uint32_t>(value))) return;
@@ -3844,6 +4303,7 @@ void native_depth_resolve(uint32_t dest) {
     sb.addReadWriteTexture(1);
     sb.end();
     std::unique_ptr<RenderDescriptorSet>& set = g.depth_sets[dest];
+    if (set) g.retired_sets.push_back({g.frames, std::move(set)});
     set = sb.create(g.device.get());
     set->setTexture(0, g.scene_depth.get(), RenderTextureLayout::SHADER_READ, g.depth_view.get());
     set->setTexture(1, r.texture.get(), RenderTextureLayout::GENERAL);
@@ -3928,6 +4388,22 @@ void native_resolve(uint32_t dest, uint32_t flags) {
 }  // namespace
 
 namespace ge { bool NativeRendererActive(); }  // ge_native_menu.cpp: fixed for the run
+namespace ge {  // ge_hooks.cpp: GPU loss hook and crash log
+void NativeReportDeviceLost() { report_device_lost(); }
+// D3D12 breadcrumbs and page-fault data for the devices made from here on. Called
+// before the presenter makes its device: the native renderer's D3D12CreateDevice
+// on the same GPU gets that same device back.
+void NativeEnableDred() {
+  if (!REXCVAR_GET(gpu_native_dred)) return;
+  ID3D12DeviceRemovedExtendedDataSettings* dred = nullptr;
+  if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
+    dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    dred->Release();
+  }
+}
+bool NativeDeviceLost() { return g_watch_dev && g_watch_dev->GetDeviceRemovedReason() != S_OK; }
+}  // namespace ge
 #define NATIVE_ON() ge::NativeRendererActive()
 
 // The game's frame limiter (native/native_hooks.toml): it spins until
@@ -4165,6 +4641,55 @@ void frame_stats(double interval_ms, double swap_ms) {
   swap_total = swap_max = 0;
 }
 
+// Test: with RenderDoc attached (renderdoccmd capture), CVAR=gpu_native_rdc_capture=true
+// on the pipe captures the next whole frame: the native renderer's device Swap to
+// Swap in native mode, the next presented frame (the Xenos path's) otherwise.
+#if GE_HAS_RENDERDOC
+RENDERDOC_API_1_0_1* renderdoc_api() {
+  static RENDERDOC_API_1_0_1* api = []() -> RENDERDOC_API_1_0_1* {
+    HMODULE m = GetModuleHandleA("renderdoc.dll");
+    if (!m) return nullptr;
+    auto get = reinterpret_cast<pRENDERDOC_GetAPI>(GetProcAddress(m, "RENDERDOC_GetAPI"));
+    RENDERDOC_API_1_0_1* a = nullptr;
+    if (!get || get(eRENDERDOC_API_Version_1_0_1, reinterpret_cast<void**>(&a)) != 1) return nullptr;
+    return a;
+  }();
+  return api;
+}
+
+void renderdoc_tick() {
+  static bool capturing = false;
+  static void* device = nullptr;
+  RENDERDOC_API_1_0_1* api = renderdoc_api();
+  if (!api) return;
+  if (capturing) {
+    const uint32_t ok = api->EndFrameCapture(device, nullptr);
+    capturing = false;
+    REXKRNL_INFO("GENATIVE RenderDoc capture {}", ok ? "written" : "FAILED");
+  }
+  if (!REXCVAR_GET(gpu_native_rdc_capture)) return;
+  rex::cvar::SetFlagByName("gpu_native_rdc_capture", "false");
+  api->MaskOverlayBits(0, 0);  // keep RenderDoc's overlay out of test screenshots
+  device = NATIVE_ON() && g.device && !g_vulkan ? static_cast<void*>(static_cast<D3D12Device*>(g.device.get())->d3d) : nullptr;
+  if (device) {
+    api->StartFrameCapture(device, nullptr);
+    capturing = true;
+  } else {
+    api->TriggerCapture();  // the Xenos path draws on its own thread: next present to present
+  }
+  REXKRNL_INFO("GENATIVE RenderDoc capture started ({})", device ? "native device, swap to swap" : "next presented frame");
+}
+#else
+void renderdoc_tick() {}
+#endif
+
+// The game's per-frame copy of its graphics setting into the render flag (see
+// ModeWarm): inverted while a hidden warm-up frame is drawn.
+extern "C" REX_FUNC(sub_82099708) {
+  __imp__sub_82099708(ctx, base);
+  if (NATIVE_ON() && g_mode_warm.left > 0) base[kRenderModeFlag] ^= 1;
+}
+
 extern "C" REX_FUNC(sub_821996F8) {
   static LARGE_INTEGER freq{}, last{};
   if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
@@ -4179,7 +4704,24 @@ extern "C" REX_FUNC(sub_821996F8) {
   if (NATIVE_ON() && ctx.r3.u32) gmem()[ctx.r3.u32 + 10941] |= 0x02;
   if (NATIVE_ON()) g.front_buffer = ctx.r4.u32;
   __imp__sub_821996F8(ctx, base);
-  if (NATIVE_ON()) present_frame();
+  if (NATIVE_ON()) {
+    present_frame();
+    ModeWarm& w = g_mode_warm;
+    const uint32_t stage = g32(0x82423E00u);
+    if (stage != w.stage) {
+      w.stage = stage;
+      w.done = stage == kFrontEndStage || !REXCVAR_GET(gpu_native_warm_modes);
+      w.left = 0;
+    }
+    if (w.left > 0) {
+      --w.left;  // that frame was drawn in the other mode and not shown
+    } else if (!w.done && g.draws >= kWarmMinDraws) {
+      w.done = true;
+      w.left = kWarmFrames;
+      REXKRNL_INFO("GENATIVE stage {}: drawing {} hidden frames in the other graphics mode", stage, kWarmFrames);
+    }
+  }
+  renderdoc_tick();
   QueryPerformanceCounter(&t1);
   const auto ms = [&](int64_t ticks) { return double(ticks) * 1000.0 / double(freq.QuadPart); };
   frame_stats(last.QuadPart ? ms(t0.QuadPart - last.QuadPart) : 0.0, ms(t1.QuadPart - t0.QuadPart));
