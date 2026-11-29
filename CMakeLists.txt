@@ -42,12 +42,15 @@ set(GE_SOURCES
     src/ge_username.cpp
     src/ge_ce_patches.cpp
     src/ge_native_menu.cpp
+    src/ge_lan_adapters.cpp
+    src/ge_lan_diagnostics.cpp
     src/ge_portraits.cpp
     src/ge_gpu_detect.cpp
     src/ge_device.cpp
     src/ge_native_probe.cpp
     src/ge_native_gpu.cpp
     src/ge_native_shaders.cpp
+    src/ge_hit_fixes.cpp
 )
 
 # The release version: VERSION is the single source of truth (Make-Release.ps1
@@ -98,13 +101,23 @@ set_target_properties(ge PROPERTIES OUTPUT_NAME "GoldenEye 007")
 
 rexglue_setup_target(ge GPU_PLUGINS xenos)
 
-# Same CPU baseline as the PD/Hexic ports (AVX2 class). -ffp-contract=off keeps
+# x86-64-v2 (SSE4.2) so pre-2013 CPUs without AVX2 run it too (issue #22);
+# v3 was ~7-12% less CPU time. -ffp-contract=off keeps
 # float results identical to the guest (no fused multiply-add).
-target_compile_options(ge PRIVATE -march=x86-64-v3 -ffp-contract=off)
+if(NOT REX_X86_MARCH)  # set by the SDK's CMakeLists; an installed SDK doesn't
+  set(REX_X86_MARCH "x86-64-v2" CACHE STRING "x86-64 CPU level for the game code")
+endif()
+target_compile_options(ge PRIVATE -march=${REX_X86_MARCH} -ffp-contract=off)
 
 # Character pictures are read with WIC (ge_portraits.cpp).
 if(WIN32)
     target_link_libraries(ge PRIVATE windowscodecs ole32)
+    # Check for Updates (src/ge_update.h): WinHTTP and CNG's SHA-256.
+    target_link_libraries(ge PRIVATE winhttp bcrypt)
+    # Online Settings > LAN Address (src/ge_lan_adapters.cpp): the network names.
+    target_link_libraries(ge PRIVATE iphlpapi ws2_32)
+    # [lan-check] log lines (src/ge_lan_diagnostics.cpp): firewall rules, network profiles.
+    target_link_libraries(ge PRIVATE oleaut32)
 endif()
 
 # ge_version_rc.h for GoldenEye.rc (see the VERSION block above).
@@ -175,10 +188,13 @@ if(WIN32)
     target_link_libraries(ge_vk_out PRIVATE rex::runtime)  # the SDK's headers and definitions
     # renderdoc_app.h (included by the SDK's Vulkan headers): the installed SDK's
     # include/renderdoc, or the SDK source tree's thirdparty/renderdoc.
+    # The game uses it too: a test pipe word captures one frame when RenderDoc is attached.
     if(rexglue_DIR AND EXISTS "${rexglue_DIR}/../../../include/renderdoc/renderdoc_app.h")
         target_include_directories(ge_vk_out SYSTEM PRIVATE "${rexglue_DIR}/../../../include/renderdoc")
+        target_include_directories(ge SYSTEM PRIVATE "${rexglue_DIR}/../../../include/renderdoc")
     elseif(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/thirdparty/renderdoc/renderdoc_app.h")
         target_include_directories(ge_vk_out SYSTEM PRIVATE "${REXSDK_DIR}/thirdparty/renderdoc")
+        target_include_directories(ge SYSTEM PRIVATE "${REXSDK_DIR}/thirdparty/renderdoc")
     endif()
     target_link_libraries(ge PRIVATE ge_vk_out)
 endif()
