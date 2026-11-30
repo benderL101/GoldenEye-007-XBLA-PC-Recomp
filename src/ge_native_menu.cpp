@@ -1276,15 +1276,16 @@ REXCVAR_DEFINE_STRING(ge_handheld_preset, "auto", "Video",
     .allowed({"auto", "applied", "off"});
 namespace ge {
 // The preset's values. Fullscreen on the handheld's own screen; the game drawn
-// at 1x (1280x720, which these chips hold at 60 FPS) and FSR stretching it to
-// the panel (2560x1600 on a Legion Go); no MSAA; the Screen Ratio following
+// at 1.5x (1920x1080 on the native renderer, which these chips hold at 60 FPS)
+// and FSR stretching it to the panel (2560x1600 on a Legion Go); no MSAA; the
+// Screen Ratio following
 // the screen (16:9 on a 16:10 panel, with thin bars); the modern stick look,
 // so the built-in sticks turn the camera linearly with their own deadzone
 // instead of the console's acceleration ramp and spring-back; gyro aiming
 // while precise aim is held. V-Sync and texture filtering keep their defaults.
 void ApplyHandheldPresetValues() {
   rex::cvar::SetFlagByName("fullscreen", "true");
-  rex::cvar::SetFlagByName("ge_render_scale", "1");
+  rex::cvar::SetFlagByName("ge_render_scale", "1.5");
   rex::cvar::SetFlagByName("ge_upscaling", "on");
   rex::cvar::SetFlagByName("gpu_native_msaa", "1");
   rex::cvar::SetFlagByName("ge_screen_ratio", "auto");
@@ -1320,7 +1321,7 @@ bool ApplyDevicePreset() {
   if (d.handheld && GetS("ge_handheld_preset") == "auto") {
     ApplyHandheldPresetValues();
     rex::cvar::SetFlagByName("ge_handheld_preset", "applied");
-    REXLOG_INFO("Device: {} found: handheld preset applied (fullscreen, 1x render scale, FSR)",
+    REXLOG_INFO("Device: {} found: handheld preset applied (fullscreen, 1.5x render scale, FSR)",
                 d.name);
     changed = true;
   }
