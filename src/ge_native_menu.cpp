@@ -65,6 +65,7 @@ void ApplyPlayerName(const std::string& name);  // ge_hooks.cpp
 void ApplyUpscaling();                          // below
 std::wstring LauncherPath();                    // ge_hooks.cpp
 void RunSetupAgain();                           // ge_hooks.cpp
+void ReapplyAutoAim();                          // ge_hooks.cpp: ge_autoaim -> the profile
 void PersistSettings();                         // below
 void ApplyHandheldPresetValues();               // below
 std::string HandheldPresetText();               // below
@@ -1279,7 +1280,8 @@ namespace ge {
 // at 1.5x (1920x1080 on the native renderer, which these chips hold at 60 FPS)
 // and FSR stretching it to the panel (2560x1600 on a Legion Go); no MSAA; the
 // Screen Ratio following
-// the screen (16:9 on a 16:10 panel, with thin bars); the modern stick look,
+// the screen (16:9 on a 16:10 panel, with thin bars); the game's Auto-Aim on;
+// the modern stick look,
 // so the built-in sticks turn the camera linearly with their own deadzone
 // instead of the console's acceleration ramp and spring-back; gyro aiming
 // while precise aim is held. V-Sync and texture filtering keep their defaults.
@@ -1297,6 +1299,13 @@ void ApplyHandheldPresetValues() {
   // Gyro while aiming: inert on a pad without a gyroscope the runtime can
   // read, so it costs nothing where it does not apply.
   rex::cvar::SetFlagByName("ge_gyro_mode", "aim");
+  // The game's Auto-Aim, which the port keeps in ge_autoaim and switches off
+  // by default for mouse players: on sticks it is the N64's own default and
+  // the right one. ge_autoaim_tick carries it into the profile when one loads;
+  // applied from the Video page with a profile already loaded, it asks for
+  // that again.
+  rex::cvar::SetFlagByName("ge_autoaim", "true");
+  ReapplyAutoAim();
 }
 std::string HandheldPresetText() {
   if (GetS("ge_handheld_preset") == "applied") return "Applied";

@@ -113,10 +113,10 @@ HANDHELDS (LEGION GO, STEAM DECK, ROG ALLY)
 
 On one of these the game sets itself up the first time it starts: fullscreen
 on the device's screen, render scale 1.5x with FSR stretching the picture to
-the panel, anti-aliasing off, screen ratio following the screen, and Modern
+the panel, anti-aliasing off, screen ratio following the screen, Modern
 Stick Look on (Gamepad Look), so the built-in sticks turn the camera
-linearly with their own deadzone settings. Setup ticks "start in
-fullscreen" for you there too. After that your own changes in
+linearly with their own deadzone settings, and the game's Auto-Aim on, as
+on the N64. Setup ticks "start in fullscreen" for you there too. After that your own changes in
 Video Settings stand (the preset is applied once). Video Settings > Handheld
 Preset applies the same settings on any PC.
 
