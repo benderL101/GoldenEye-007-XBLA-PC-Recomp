@@ -143,10 +143,11 @@ Older installations using a separate setup executable and `Game` folder can also
 The game knows these handhelds and sets itself up for them. The first time it
 starts on one it applies the **handheld preset**: fullscreen on the device's
 own screen, render scale 1x (1280×720, which the chip holds at 60 FPS) with FSR
-stretching the picture to the panel, anti-aliasing off, and the screen ratio
+stretching the picture to the panel, anti-aliasing off, the screen ratio
 following the screen (16:9 on the 16:10 panels of the Legion Go and Steam Deck,
-with thin bars top and bottom). Setup ticks *Start in fullscreen* for you there
-too. After that your own changes in Video Settings stand; the preset is
+with thin bars top and bottom), and **Modern Stick Look** on, so the built-in
+sticks turn the camera linearly with their own deadzone settings (Gamepad
+Look). Setup ticks *Start in fullscreen* for you there too. After that your own changes in Video Settings stand; the preset is
 applied once and recorded as `ge_handheld_preset = "applied"` in `ge.toml`.
 Set it to `"off"` to stop the game applying it by itself, or choose **Video
 Settings → Handheld Preset** to apply it on any PC. The device the game found

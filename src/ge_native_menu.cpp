@@ -1278,8 +1278,10 @@ namespace ge {
 // The preset's values. Fullscreen on the handheld's own screen; the game drawn
 // at 1x (1280x720, which these chips hold at 60 FPS) and FSR stretching it to
 // the panel (2560x1600 on a Legion Go); no MSAA; the Screen Ratio following
-// the screen (16:9 on a 16:10 panel, with thin bars); gyro aiming while
-// precise aim is held. V-Sync and texture filtering keep their defaults.
+// the screen (16:9 on a 16:10 panel, with thin bars); the modern stick look,
+// so the built-in sticks turn the camera linearly with their own deadzone
+// instead of the console's acceleration ramp and spring-back; gyro aiming
+// while precise aim is held. V-Sync and texture filtering keep their defaults.
 void ApplyHandheldPresetValues() {
   rex::cvar::SetFlagByName("fullscreen", "true");
   rex::cvar::SetFlagByName("ge_render_scale", "1");
@@ -1287,6 +1289,10 @@ void ApplyHandheldPresetValues() {
   rex::cvar::SetFlagByName("gpu_native_msaa", "1");
   rex::cvar::SetFlagByName("ge_screen_ratio", "auto");
   rex::cvar::SetFlagByName("ge_show_fps", "false");
+  // Modern stick look (Gamepad Look): the handheld's sticks are the main
+  // controls, and the linear camera with its deadzone rows suits them better
+  // than the console's ramp. Its speed, curve and deadzones keep their defaults.
+  rex::cvar::SetFlagByName("ge_pad_modern_look", "true");
   // Gyro while aiming: inert on a pad without a gyroscope the runtime can
   // read, so it costs nothing where it does not apply.
   rex::cvar::SetFlagByName("ge_gyro_mode", "aim");
