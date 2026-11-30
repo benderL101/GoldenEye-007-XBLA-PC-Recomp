@@ -3293,6 +3293,12 @@ static void ge_watch_help_rows(uint8_t* base) {
 // a change the player makes in the Controls options or the watch is saved
 // back, so the choice lasts whether or not the game saves its profile.
 REXCVAR_DEFINE_BOOL(ge_autoaim, false, "Input", "Auto-aim (the game's Auto-Aim option)");
+// ge_autoaim changed by the port itself while a profile is loaded (the
+// Handheld Preset row): apply it to the profile again, as on a profile load.
+static std::atomic<bool> g_autoaim_reapply{false};
+namespace ge {
+void ReapplyAutoAim() { g_autoaim_reapply.store(true, std::memory_order_relaxed); }
+}
 void ge_autoaim_tick(uint8_t* base) {
   static uint32_t last_profile = 0, settle_word = 0;
   static int settle = 0;  // frames the profile's options have been unchanged
@@ -3305,7 +3311,7 @@ void ge_autoaim_tick(uint8_t* base) {
   const uint32_t sva = profile + GE_SETTINGS_BITS;
   const uint32_t word = LD32(base, sva);
   const bool on = (word & GE_SET_AutoAim) != 0;
-  if (profile != last_profile) {
+  if (profile != last_profile || g_autoaim_reapply.exchange(false, std::memory_order_relaxed)) {
     last_profile = profile;
     applied = false;
     settle = 0;
