@@ -112,7 +112,7 @@ HANDHELDS (LEGION GO, STEAM DECK, ROG ALLY)
 -------------------------------------------
 
 On one of these the game sets itself up the first time it starts: fullscreen
-on the device's screen, render scale 1x with FSR stretching the picture to
+on the device's screen, render scale 1.5x with FSR stretching the picture to
 the panel, anti-aliasing off, screen ratio following the screen, and Modern
 Stick Look on (Gamepad Look), so the built-in sticks turn the camera
 linearly with their own deadzone settings. Setup ticks "start in

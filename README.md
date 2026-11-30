@@ -142,8 +142,8 @@ Older installations using a separate setup executable and `Game` folder can also
 
 The game knows these handhelds and sets itself up for them. The first time it
 starts on one it applies the **handheld preset**: fullscreen on the device's
-own screen, render scale 1x (1280×720, which the chip holds at 60 FPS) with FSR
-stretching the picture to the panel, anti-aliasing off, the screen ratio
+own screen, render scale 1.5x (1920×1080, which the chip holds at 60 FPS) with
+FSR stretching the picture to the panel, anti-aliasing off, the screen ratio
 following the screen (16:9 on the 16:10 panels of the Legion Go and Steam Deck,
 with thin bars top and bottom), and **Modern Stick Look** on, so the built-in
 sticks turn the camera linearly with their own deadzone settings (Gamepad
